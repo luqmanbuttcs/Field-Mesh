@@ -73,4 +73,3 @@ Uploaded evidence is kept in `server/uploads/` and referenced in MongoDB. A depl
 4. Restore the network. The app should sync automatically while open, or through Background Sync where supported. The manager sees the saved update after refreshing.
 
 Run `npm run build` to create the production client bundle and service worker.
-
