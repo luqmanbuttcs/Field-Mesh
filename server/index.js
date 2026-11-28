@@ -27,7 +27,7 @@ app.use(express.json({ limit: "12mb" }));
 app.use(session({
   name: "fieldmesh.sid",
   secret: sessionSecret,
-  store: MongoStore.create({ mongoUrl, collectionName: "sessions", ttl: maxAgeHours * 60 * 60 }),
+  store: MongoStore.create({ mongoUrl: mongoUri, collectionName: "sessions", ttl: maxAgeHours * 60 * 60 }),
   resave: false,
   saveUninitialized: false,
   cookie: {
@@ -62,3 +62,4 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     process.exit(0);
   }));
 }
+
