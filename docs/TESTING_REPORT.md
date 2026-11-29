@@ -425,3 +425,184 @@ The checks in this report belong to exactly two categories. They are not equival
 | Live deployment / external integrations | 4 | 0 | 0 | **4** |
 
 **Current authoritative totals as of commit `b31513c`: 91 automated tests PASS, 0 FAIL, natural exit code 0; production build PASS; the four live deployment / external integration checks remain BLOCKED and have not been executed.**
+
+---
+
+# Phase 4 — Final release verification (2026-11-29, base commit `38945f6`)
+
+Full release-candidate verification executed end to end: clean dependency install, the complete automated suite, a real-browser walkthrough of every user workflow (including full offline emulation and photo capture), live API security checks, responsive layout inspection at four viewports, and a dependency security audit with remediation. One data-integrity defect was found during live offline testing, fixed, regression-tested and re-verified in the browser. Everything below is real execution output from this environment.
+
+**Environment:** Node v24.22.3, npm 11.19.1, MongoDB 8.0.4 on 127.0.0.1:27017 (isolated `fieldmesh-test` database for the suite, isolated `fieldmesh-live` database for the browser walkthrough — the production/Atlas database is never touched), headless Chrome 158 via agent-browser automation. Base commit `38945f6`; the defect fix and regression tests are committed on top of it.
+
+## Defect found and fixed in this phase
+
+| # | Severity | Defect | Root cause | Fix | Verification |
+|---|---|---|---|---|---|
+| 1 | **Critical (data integrity)** | Photos attached to an offline field update were stored in the IndexedDB `photos` store but the outbox entry's `photoIds` stayed empty. The queued photos never rendered in the photo strip after an app restart, were never uploaded to the server after reconnection, and were never cleaned up — silent photo loss on every offline save with photos, and the three-photo limit silently reset after every reload. | `saveFieldWork` in `src/App.jsx` built the `enqueueFieldUpdate` draft without `photoIds`, while `createFieldUpdateEntry` defaults the parameter to `[]`. The automated tests encoded the correct contract (they pass `photoIds`), but nothing exercised App.jsx's own call. | The draft now carries `photoIds: newPhotos.map(photo => photo.id)` — the exact ids of the blobs stored in the same transaction. | Reproduced live in headless Chrome (outbox dump showed `photoIds: []` with 3 orphaned blobs); fixed; re-ran the complete live offline cycle (attach photos → save → offline reload → reconnect): photos persisted in the UI, uploaded after reconnection, outbox and photos store both emptied after acknowledgement, server order shows both photos. Regression tests added: `test/syncWiring.test.js` "App.jsx passes the attached photo ids into the enqueueFieldUpdate draft" (mutation-tested: fails on the unfixed source, passes on the fix) and `test/frontendSync.test.js` "photos attached offline stay linked to their queued mutation across an app restart and sync after reconnection". |
+
+## Dependency security audit — findings fixed
+
+`npm audit` at the start of this phase reported **8 vulnerabilities (4 moderate, 4 high)**: `glob` 9.0.0–14.0.1 and `minimatch` 7.0.0–11.0.0 (build-time, via `workbox-build` → `vite-plugin-pwa`) and a nested `zod` < 4.6.6 (high, via `@vercel/blob` → `@vercel/oidc` → `@vercel/cli-config`, which hard-pins `zod@4.1.11`).
+
+Remediation — targeted dependency overrides, **no downgrades, no `npm audit fix --force`**:
+
+| Override | Result |
+|---|---|
+| `workbox-build` → `glob@14.0.6` (patched for GHSA-3g3m-2fjr-6pw4; brings patched `minimatch@^11.0.5`) | Build-time `glob`/`minimatch` advisories resolved; production build and PWA precache verified working on glob 14 |
+| `@vercel/cli-config` → `zod@4.6.7` (the same patched version the app already declares) | High-severity `zod` advisory (GHSA-mrhx-c7xc-m3w5) resolved without touching `@vercel/blob@2.9.0` (already the latest release) |
+
+**Result: `npm audit` now reports 0 vulnerabilities.** `npm install` regenerated `package-lock.json` once to record the overrides; `npm ci` after that is clean and in sync.
+
+## Automated verification (all executed)
+
+Commands and results:
+
+| Command | Result |
+|---|---|
+| `npm ci` (clean install from the existing lockfile, twice: before and after the override regeneration) | PASS — exit 0 |
+| `npm test` (Node built-in runner, all six test files) | PASS — exit 0, natural termination |
+| `npm run build` (Vite 8.4.0 + PWA v2.0.0 injectManifest) | PASS — exit 0, 63 modules, `dist/` emitted, 7 precache entries (496.99 KiB), `dist/sw.js` + `dist/manifest.webmanifest` + auto-injected registration |
+| `node --check` on all 14 server/shared/api modules (`server/index.js`, `app.js`, `db.js`, `cookieConfig.js`, `photoStorage.js`, `seed.js`, `middleware/auth.js`, `models/{Organization,User,WorkOrder}.js`, `routes/{auth,workOrders}.js`, `shared/workOrderStatus.js`, `api/index.js`) | PASS — all parse cleanly |
+| `npm audit` | PASS — 0 vulnerabilities after the documented overrides (was 8: 4 moderate, 4 high) |
+
+Per-file test breakdown (each file also run individually, each exit 0):
+
+| Test file | Tests | Pass | Fail |
+|---|---|---|---|
+| `test/frontendSync.test.js` (atomic outbox + shared sync engine, incl. 1 new photo-linkage regression) | 16 | 16 | 0 |
+| `test/syncWiring.test.js` (static wiring guards, incl. 1 new photo-draft guard) | 10 | 10 | 0 |
+| `test/server.test.js` (backend integration, isolated `fieldmesh-test` database) | 28 | 28 | 0 |
+| `test/vercelBackend.test.js` (Vercel-shaped app factory integration) | 18 | 18 | 0 |
+| `test/vercelConfig.test.js` (deployment configuration, no database) | 15 | 15 | 0 |
+| `test/workOrderStatus.test.js` + `test/outboxQueue.test.js` (unit) | 6 | 6 | 0 |
+| **Total** | **93** | **93** | **0** |
+
+(The previous phase baseline of 91 was reconfirmed before the fix; the count is now 93 with the two new regression tests. No test was weakened or removed.)
+
+## Real-application verification (headless Chrome against the production build served by `node server/index.js`)
+
+All checks below were executed with browser automation on the real application; the authenticated API checks were additionally exercised with curl.
+
+### Authentication and sessions — PASS
+
+| Check | Evidence | Status |
+|---|---|---|
+| Invalid credentials rejected | Browser: "Email or password is incorrect."; API 401 | PASS |
+| Manager login | Dashboard renders: stats, work board, "New work order" | PASS |
+| Technician login | Technician dashboard renders: assignments only, no manager controls | PASS |
+| Session persists across full page reload | Manager + technician both remained signed in after `reload` (MongoDB-backed session cookie) | PASS |
+| Logout | Returns to "Welcome back" screen; `GET /api/auth/me` without cookie → 401 | PASS |
+| Role-based API restrictions | Technician session: `GET /api/work-orders/team` → 403, `POST /api/work-orders` → 403; manager-only UI absent for technicians | PASS |
+| Organization isolation | Enforced in every query (`organizationId` scoping + assignment checks); covered by `server.test.js` ("does not leak cross-org data", unassigned technician photo access → 404) | PASS |
+| Production cookie configuration | `server/cookieConfig.js` shared by issuance and clearing; `test/vercelBackend.test.js` verifies HttpOnly + Secure + SameSite=None on the Vercel path and Lax locally | PASS |
+
+### Manager workflows — PASS
+
+Create work order (title "Inspect air handling unit", site, technician assignment from team list, instructions) → appears in board as `Scheduled`; manager detail panel shows site instructions, checklist progress, assigned technician; technician's synced update ("In Progress", notes, photos) visible from a second manager browser session; status badges consistent between roles at every step.
+
+### Technician workflows — PASS
+
+Assigned work order list; detail view with instructions; checklist completion; status change through the WORK STATUS select (Scheduled → In Progress → Completed verified end to end); field notes; photo attach; save + sync ("Field update synced successfully."); reopening a completed work order is rejected ("Work order status cannot move from Completed to In Progress." — 400).
+
+### Offline workflow (browser offline emulation) — PASS
+
+Full cycle executed twice — once reproducing defect #1, once verifying the fix:
+
+| Step | Result |
+|---|---|
+| Load app online, sign in, open assigned order | PASS |
+| Network cut (`set offline on`) | "Offline mode" pill shows; connection state correct |
+| Reload while offline | PWA shell from the service-worker precache; orders and form state from IndexedDB; previous notes/checklist restored |
+| Offline edits: checklist, notes, status; multiple saves | SYNC QUEUE counter increments (1 → 2); "Save offline update" label; optimistic UI shows pending state |
+| Photos attached while offline | Compressed client-side (1280 px, JPEG 0.75); previews render; 4th photo blocked (Add-photo control hidden at the 3-photo limit) |
+| Close/reopen (reload) while offline | Notes, checklist, status, queue counter all persist; after the fix, queued photo thumbnails also persist |
+| Reconnect | `online` event triggers automatic sync; "Field update synced successfully."; queue counter returns to 0 |
+| IndexedDB state after sync | Outbox: 0 entries; photos store: 0 records (delivered photos cleaned); cached order = server state (version bumped, photos attached) |
+| No data loss / no duplicates | Outbox empty after sync; server order shows exactly the submitted photos once each |
+
+### Synchronization and conflict resolution — PASS
+
+| Scenario | Result |
+|---|---|
+| Two devices, same account: device A queues an update offline while device B syncs a different update | A reconnects → 409 VERSION_CONFLICT → work order flagged **Review needed**, conflict card "Another update reached the server first.", field work preserved |
+| Resolve **Keep my field work** | All queued mutations of that order consolidated into one re-based entry (server baseVersion), resubmitted and accepted; server version 4 → 5; outbox empty afterwards; no duplicate records |
+| Resolve **Use server** | Server state cached locally (version 6), losing local copy discarded from the outbox, form shows server content ("The newer server version is now on this device.") |
+| Sequential baseVersions across multiple queued saves | Chained automatically by `createFieldUpdateEntry`/`rebaseQueuedEntries` (covered live by the multi-save cycle and by `frontendSync.test.js`) |
+
+### Photographs — PASS (local filesystem backend; Blob backend BLOCKED, see below)
+
+| Check | Evidence | Status |
+|---|---|---|
+| Maximum three photos per order | 4th attachment blocked in UI; server rejects a fourth (`"A work order can have up to three photos."` — `vercelBackend.test.js`) | PASS |
+| File type validation | UI restricts to jpeg/png/webp; server validates declared MIME **and** magic bytes — fake JPEG (HTML payload) rejected: "The photo content does not match its file type." | PASS |
+| File size validation | Client: >12 MB input rejected, output of compression capped at 1 MB; server: 3 MB per photo cap (decodeImage), 4.2 MB base64 cap per photo (zod) | PASS |
+| Image compression | 900×700 JPEG (140 KB) compressed to 1280 px ≈ 108 KB on device | PASS |
+| Offline persistence + upload after reconnection | Verified in the fixed live cycle above | PASS |
+| Correct association | Both photos stored with the work order, original names preserved, retrievable via authenticated URLs | PASS |
+| Secure retrieval | Authenticated GET → 200 `image/jpeg`, byte-exact round trip (108,109 bytes, JPEG magic verified); no cookie → 401; cross-technician → 404 (`server.test.js`) | PASS |
+| No dependence on persistent local filesystem in production | `server/photoStorage.js` selects Vercel Blob (private) on Vercel and requires `BLOB_READ_WRITE_TOKEN`, else explicit 503 — verified by `vercelConfig.test.js` + `vercelBackend.test.js` | PASS |
+
+### Responsive interface — PASS (browser automation; physical devices not available)
+
+| Viewport | Manager | Technician |
+|---|---|---|
+| 390 × 844 (mobile) | No horizontal overflow (scrollWidth 390 = innerWidth), bottom nav, full-width actions | Same — clean |
+| 768 × 1024 (tablet) | Collapsed sidebar rail, 2-col stats, detail below board | Same — clean |
+| 1366 × 768 (laptop) | Dual-panel layout intact | Same — clean |
+| 1440 × 900 (desktop) | Full sidebar + dual panel | Same — clean |
+
+All eight viewport/role combinations measured `document.documentElement.scrollWidth === window.innerWidth` (zero horizontal overflow); screenshots reviewed visually for clipping/overlap — none found. Screenshots retained in the working notes (`screens-final/`). **Physical-device testing (real touch, real camera, real install) remains BLOCKED.**
+
+## Vercel configuration verification — PASS (static verification; live deployment BLOCKED)
+
+| Check | Evidence | Status |
+|---|---|---|
+| `vercel.json` valid and complete | `framework: vite`, `installCommand: npm ci`, `buildCommand: npm run build`, `outputDirectory: dist` | PASS |
+| API routing before SPA fallback | Rewrite `/api/(.*)` → `/api` declared before `/(.*)` → `/index.html`; `vercelConfig.test.js` asserts the order | PASS |
+| React fallback routing | Deep routes serve `index.html` (production smoke test, Phase 2; unchanged code) | PASS |
+| Function entry + cold start | `api/index.js` awaits `ensureConnection` before `createApp`, exports handler + `maxDuration: 10` | PASS |
+| MongoDB connection reuse | Single Mongoose client shared by the app and the Mongo session store (`client: mongoose.connection.getClient()`); failed cold-start promises reset so the next invocation can retry | PASS |
+| Session handling in production | `SameSite=None; Secure` + HttpOnly on the Vercel path (test-verified); sessions stored server-side in MongoDB | PASS |
+| Request body limit vs photos | `express.json({ limit: "12mb" })`; client compression keeps three queued photos ≈ 4.1 MB, under the 4.5 MB Vercel Functions request limit | PASS |
+| Private Blob storage | `access: "private"` on upload and retrieval; missing token on Vercel → explicit 503, never a public fallback | PASS |
+| Environment variable handling | `SESSION_SECRET` length/placeholder validation at boot; `MONGO_URI` required; `.env.example` documents exactly which variables Vercel needs and which are local-only | PASS |
+| Error handling without secret exposure | Global handler logs only `error.name` + `error.message`, returns a generic 500 body; no connection strings in any response | PASS |
+| Local development workflow unchanged | `npm run dev`, `npm start`, `npm run seed`, `npm test`, `npm run build` all function as before (exercised this phase) | PASS |
+
+## MongoDB / Atlas safety — PASS
+
+- The test suite and the browser walkthrough used **only local mongod 8.0.4** with dedicated throwaway databases (`fieldmesh-test`, `fieldmesh-live`). The production/Atlas database was never connected to, read, written or seeded. The production `MONGO_URI` was never used by any command in this phase.
+- `npm run seed` verified idempotent (skips existing accounts, creates nothing destructive) and guarded (refuses placeholder/short passwords).
+- `.env` was read only for its variable names (never values) and never modified; it remains git-ignored.
+
+## External services that could not be tested (BLOCKED — not claimed as passing)
+
+| Check | Status | What is required |
+|---|---|---|
+| Live Vercel deployment | **BLOCKED** | Import the repository in the Vercel dashboard and deploy (no Vercel credentials in this environment). Steps: `DEPLOY.md` §1–3, §7. |
+| Real Vercel Blob upload/retrieval (private store) | **BLOCKED** | Connect a **PRIVATE** Blob store so `BLOB_READ_WRITE_TOKEN` is injected; then verify a technician photo sync end to end on the deployment (`DEPLOY.md` §4, §10). The SDK interaction pattern (`put`/`get` with `access: "private"`) is configuration-tested locally only. |
+| Production Atlas connectivity | **BLOCKED** | Configure the Atlas database user + network access and set `MONGO_URI` on Vercel (`DEPLOY.md` §5–6); then verify login + data on the deployment. |
+| Background Sync while the installed application is closed | **BLOCKED** | Requires a real installed PWA on a Chromium device (Chromium-only API). The service worker's `sync` handler reuses the same verified sync engine, and the `window online` fallback was verified live, but the closed-app retry itself was not executed. |
+| Physical-device PWA verification (install prompt, camera capture, airplane-mode reload on real hardware) | **BLOCKED** | Real Android/iOS device testing (`DEPLOY.md` §11). |
+
+## Summary (this phase)
+
+| Category | Total | Pass | Fail | Blocked |
+|---|---|---|---|---|
+| Defects found and fixed | 1 | 1 | 0 | 0 |
+| Dependency audit findings fixed (overrides, no downgrades) | 8 | 8 | 0 | 0 |
+| Automated tests (`npm test`) | 93 | 93 | 0 | 0 |
+| Syntax checks (14 modules) | 14 | 14 | 0 | 0 |
+| Production build | PASS | — | — | — |
+| npm audit | 0 vulnerabilities | — | — | — |
+| Authentication / session checks (live) | 8 | 8 | 0 | 0 |
+| Manager workflow checks (live) | 6 | 6 | 0 | 0 |
+| Technician workflow checks (live) | 8 | 8 | 0 | 0 |
+| Offline workflow steps (live, twice: reproduce + verify fix) | 8 | 8 | 0 | 0 |
+| Sync / conflict scenarios (live) | 4 | 4 | 0 | 0 |
+| Photograph checks | 8 | 8 | 0 | 0 |
+| Responsive viewport/role combinations (live) | 8 | 8 | 0 | 0 |
+| Vercel configuration checks | 11 | 11 | 0 | 0 |
+| External services (deployment, Blob, Atlas, device PWA) | 5 | 0 | 0 | **5** |
+
+**Current authoritative totals as of this phase (commit that carries the fix): 93 automated tests PASS, 0 FAIL, natural exit code 0; production build PASS; `npm audit` 0 vulnerabilities; all executable user workflows verified live in a real browser, including the full offline-first cycle with photographs and both conflict resolutions; 5 external-service checks remain BLOCKED and are not claimed as passing.**
