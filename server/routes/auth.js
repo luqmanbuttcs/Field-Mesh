@@ -5,6 +5,7 @@ import { z } from "zod";
 import Organization from "../models/Organization.js";
 import User from "../models/User.js";
 import { requireAuth } from "../middleware/auth.js";
+import { sessionCookieAttributes } from "../cookieConfig.js";
 
 const router = Router();
 const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false });
@@ -54,7 +55,9 @@ router.post("/logout", async (req, res, next) => {
   if (!req.session) return res.sendStatus(204);
   req.session.destroy(error => {
     if (error) return next(error);
-    res.clearCookie("fieldmesh.sid", { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production" });
+    // Clear the cookie with exactly the attributes it was issued with
+    // (local: Lax/HTTP, Vercel: None/HTTPS) so browsers reliably delete it.
+    res.clearCookie("fieldmesh.sid", req.app?.locals?.cookieAttributes ?? sessionCookieAttributes());
     res.sendStatus(204);
   });
 });

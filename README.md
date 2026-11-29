@@ -30,9 +30,14 @@ FieldMesh is an offline-first field-operations platform built for facility-maint
 
 ```
 Field-Mesh/
+├── api/
+│   └── index.js          — Vercel Function entry point (Express handler)
 ├── server/
-│   ├── index.js          — Express application entry point
+│   ├── index.js          — Local/traditional hosting entry point
+│   ├── app.js            — Express application factory (shared by both entry points)
+│   ├── cookieConfig.js   — Session cookie attributes per environment
 │   ├── db.js             — Mongoose connection helper
+│   ├── photoStorage.js   — Photo storage abstraction (Vercel Blob / local filesystem)
 │   ├── seed.js           — Demo organization and account seed
 │   ├── middleware/
 │   │   └── auth.js       — requireAuth / requireManager middleware
@@ -43,7 +48,7 @@ Field-Mesh/
 │   ├── routes/
 │   │   ├── auth.js       — login, me, logout
 │   │   └── workOrders.js — CRUD and sync routes
-│   └── uploads/          — Uploaded photograph files
+│   └── uploads/          — Local photo storage (development only)
 ├── shared/
 │   └── workOrderStatus.js — Canonical status values and transition rules
 ├── src/
@@ -57,12 +62,18 @@ Field-Mesh/
 │   └── workOrderForm.js  — Technician form initialisation
 ├── test/
 │   ├── server.test.js    — Backend integration tests (supertest)
+│   ├── vercelBackend.test.js   — Application factory / Vercel-path integration tests
+│   ├── vercelConfig.test.js    — Deployment configuration tests
 │   ├── workOrderStatus.test.js — Status lifecycle unit tests
 │   └── outboxQueue.test.js     — Outbox queue unit tests
 ├── docs/
-│   └── TESTING_REPORT.md — Detailed test log
+│   ├── TESTING_REPORT.md — Detailed test log
+│   ├── MVP-spec.md       — Product specification
+│   └── capability-map.md — Capability mapping
 ├── public/
 │   └── fieldmesh.svg     — Application icon
+├── DEPLOY.md             — Step-by-step Vercel deployment guide
+├── vercel.json           — Vercel build, routing and header configuration
 ├── .env.example          — Environment variable template
 ├── index.html
 ├── package.json
@@ -162,7 +173,17 @@ npm start
 
 The production server serves the compiled React application from `dist/` and the API from the same port (`5000` by default). Open `http://localhost:5000`.
 
-**Note:** The service worker requires HTTPS in production (except on `localhost`). For a deployed instance, place the application behind a reverse proxy with TLS.
+**Note:** The service worker requires HTTPS in production (except on `localhost`). For a public deployment, use the built-in Vercel pipeline instead of a custom reverse proxy — see **[DEPLOY.md](DEPLOY.md)**.
+
+## Deploying to Vercel
+
+FieldMesh deploys to Vercel as a static Vite frontend plus a single Express serverless function:
+
+- `vercel.json` builds the frontend (`npm run build` → `dist/`) and rewrites `/api/*` to the `api/index.js` function before any SPA fallback applies.
+- Photographs are stored in a private Vercel Blob store (`BLOB_READ_WRITE_TOKEN` is injected automatically when a store is connected) and served only through the authenticated photo endpoint.
+- MongoDB Atlas network access, environment variables, Blob wiring and post-deployment test plans are documented step by step in **[DEPLOY.md](DEPLOY.md)**.
+
+All local commands keep working unchanged.
 
 ## Demo accounts
 

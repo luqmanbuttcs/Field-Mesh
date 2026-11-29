@@ -166,3 +166,138 @@ npx playwright test
 | Live browser / offline tests | 6 | 0 | 0 | 6 |
 
 **51 checks executed — 51 PASS, 0 FAIL, 6 BLOCKED (require live browser or external service).**
+
+---
+
+# Phase 2 — Vercel deployment readiness (2026-11-29)
+
+Executed against `feat/offline-first-mvp` at checkpoint `7fc8d6a` plus the Vercel-readiness changes described below. All results below are real command output; nothing is projected.
+
+## Bugs found while verifying the checkpoint (fixed in this phase)
+
+| # | Bug | Location | Symptom | Fix | Verified by |
+|---|---|---|---|---|---|
+| 1 | Wrong regex capture group for photo payload | `server/routes/workOrders.js` `decodeImage()` | `match[2]` returned the subtype ("jpeg"), not the base64 payload — every photo sync failed with "The photo content does not match its file type." | Use `match[3]` for the payload | `test/vercelBackend.test.js` "technician sync uploads a photo…" and live smoke test |
+| 2 | Local uploads written outside the documented folder | `server/photoStorage.js` | `new URL("../uploads/")` resolved to `<repo-root>/uploads/` (not `server/uploads/`, not gitignored) | Resolve to `./uploads/` (i.e. `server/uploads/`) | Upload-path assertions + `.gitignore` match |
+| 3 | Production entry crashed on boot | `server/index.js` | `ReferenceError: express is not defined` with `NODE_ENV=production` (`npm start`) | Add missing `express` import | Production smoke test (see below) |
+| 4 | Backend test process never exited | `test/server.test.js` | connect-mongo store connection left the event loop alive after `mongoose.disconnect()` | Close the store in the cleanup test (`store.close()`) | `npm test` now terminates with `fail 0` |
+| 5 | Logout cleared the session cookie with the wrong attributes on Vercel | `server/routes/auth.js` | `sameSite: "lax"` did not match the issued `SameSite=None; Secure` cookie | Shared `server/cookieConfig.js` used by issuance and clearing | `test/vercelBackend.test.js` logout tests |
+| 6 | Session store opened a second MongoDB connection | `server/app.js` | `MongoStore.create({ mongoUrl })` doubled Atlas connections per instance | `MongoStore.create({ client: mongoose.connection.getClient() })` | `test/vercelBackend.test.js` "sessions persist across factory apps…" |
+| 7 | Blob backend detection used a variable Vercel does not inject | `server/photoStorage.js` | Gate on `VERCEL_BLOB_STORE_ID` would silently fall back to ephemeral filesystem on Vercel | Select backend from `VERCEL=1` + `BLOB_READ_WRITE_TOKEN` (the variable the SDK actually reads), with optional `PHOTO_STORAGE_BACKEND` override; misconfiguration returns an explicit 503 | `test/vercelConfig.test.js` + 503 integration test |
+| 8 | Logout button hidden at ≤860px viewports | `src/app.css` | No logout control at tablet/mobile widths | Topbar logout button shown ≤860px | Browser screenshots at 768px and 390px |
+| 9 | Workspace chip text overflowed the collapsed sidebar rail | `src/app.css` | Clipped "orthstar Faci…" text at 768px (`.workspace-chip b` overrode `font-size: 0`) | Hide the chip entirely at ≤860px | Browser screenshot at 768px |
+
+## Vercel configuration tests (`test/vercelConfig.test.js` — 15 tests, no database required)
+
+Command: `node --test test/vercelConfig.test.js`
+
+| Test | Status |
+|---|---|
+| vercel.json exists and is valid JSON | PASS |
+| vercel.json builds the React/Vite static frontend | PASS |
+| vercel.json routes /api/* to the Express function before the SPA fallback | PASS |
+| vercel.json keeps the service worker and manifest fresh for PWA updates | PASS |
+| function entry point exists and exports a handler plus runtime config | PASS |
+| photo storage selects Vercel Blob on Vercel when a Blob token exists | PASS |
+| photo storage throws a config error on Vercel without a Blob token | PASS |
+| photo storage falls back to the local filesystem outside Vercel | PASS |
+| PHOTO_STORAGE_BACKEND overrides automatic selection | PASS |
+| photo storage never writes outside the uploads directory locally | PASS |
+| session cookies use SameSite=None and Secure on Vercel | PASS |
+| session cookies use SameSite=Lax over HTTP locally | PASS |
+| .env.example documents every variable the deployment needs | PASS |
+| .env.example contains placeholders only, never real credentials | PASS |
+| local development commands are preserved | PASS |
+
+## Vercel-path backend tests (`test/vercelBackend.test.js` — 18 tests, isolated `fieldmesh-test` database)
+
+Environment: Node v24.22.3, local MongoDB 8.0.4 on 127.0.0.1:27017, `TEST_MONGO_URI` derived as `mongodb://127.0.0.1:27017/fieldmesh-test` (never the production database). The Vercel-shaped app (`createApp({ isVercel: true })`) is exercised with the platform proxy simulated via `X-Forwarded-Proto: https`, matching how Vercel forwards requests.
+
+| Test | Status |
+|---|---|
+| GET /api/health works through the application factory | PASS |
+| unknown API routes return JSON 404, not the React fallback | PASS |
+| on Vercel the session cookie is HttpOnly, Secure and SameSite=None | PASS |
+| locally the session cookie is SameSite=Lax without Secure | PASS |
+| logout on Vercel destroys the session and clears the cookie with matching attributes | PASS |
+| logout locally clears the cookie with the local attributes | PASS |
+| sessions persist across factory apps via the shared MongoDB session store | PASS |
+| manager can create a work order through the factory app | PASS |
+| technician sync uploads a photo and receives an authenticated URL | PASS |
+| the authenticated photo endpoint returns the exact stored bytes | PASS |
+| photos are not retrievable without a session | PASS |
+| a technician from another organization cannot read the photo | PASS |
+| work orders cannot exceed three photos | PASS |
+| malformed photo payloads are rejected with clear errors | PASS |
+| missing Blob configuration surfaces as 503 with an actionable message | PASS |
+| invalid status transitions stay blocked through the factory app | PASS |
+| api/index.js exports the Express handler and runtime config | PASS |
+| cleanup: remove test data and disconnect | PASS |
+
+## Full suite and build
+
+Command: `npm test` (Node built-in runner, all five test files together)
+
+```
+ℹ tests 67
+ℹ suites 0
+ℹ pass 67
+ℹ fail 0
+ℹ cancelled 0
+```
+
+Command: `npm run build` → PWA v2.0.0, `mode: injectManifest`, precache 7 entries, `dist/sw.js`, `dist/registerSW.js`, `dist/manifest.webmanifest` generated. Service-worker registration is auto-injected into `dist/index.html` (`<script id="vite-plugin-pwa:register-sw" src="/registerSW.js">`).
+
+## Production-mode smoke test (`NODE_ENV=production npm start` against local MongoDB)
+
+Executed with curl + Python HTTP client through the real Express server serving `dist/`:
+
+| Step | Result |
+|---|---|
+| `GET /api/health` | `{"status":"ok"}` |
+| `GET /` and deep route `/some-deep-route` | 200 (SPA fallback) |
+| `GET /sw.js`, `GET /manifest.webmanifest` | 200 |
+| Manager login → team list → create work order | 200 / 200 / 201 |
+| Technician sync with photo | 200, version 2, photo URL `/api/work-orders/:id/photos/:photoId` |
+| Authenticated photo retrieval | 200, `image/jpeg`, 160 bytes, byte-identical to upload |
+| Mutation replay (idempotency) | 200 with `duplicate: true` |
+| Manager view of the order | photos: 1, status: completed, version: 2 |
+| Logout → `GET /api/auth/me` | 204 → 401 (session destroyed) |
+
+## Live browser verification (Playwright via agent-browser, Chrome 158)
+
+Production build served by `npm start`; screenshots stored under `screens/` in the working notes.
+
+| Check | Viewport | Result |
+|---|---|---|
+| Login page renders, form focus states intact | 1440×900 | PASS |
+| Manager dashboard: sidebar, stats, work board, detail panel, photo thumb | 1440×900 | PASS |
+| Collapsed sidebar rail; no clipped text; topbar logout reachable | 768×900 | PASS (after fix #8/#9) |
+| Bottom nav bar; topbar logout; no horizontal overflow | 390×844 | PASS |
+| Technician form: checklist, notes, photo strip, save button | 390×844 | PASS |
+| Offline reload: service-worker shell + IndexedDB data render, "Offline mode" pill and offline banner | 390×844 | PASS |
+| Reconnect: "Connected" pill returns, data refreshed | 390×844 | PASS |
+
+## Live integrations that remain blocked
+
+| Check | Blocker |
+|---|---|
+| Real Vercel deployment | Requires the repository owner to import the project in the Vercel dashboard and authenticate (no Vercel credentials available in this environment). All local verification of the deployment configuration is complete; remaining steps are documented in `DEPLOY.md`. |
+| Real Vercel Blob upload/retrieval | Requires the connected Blob store's `BLOB_READ_WRITE_TOKEN` (injected only on a real deployment). SDK interaction is covered by configuration tests; the authenticated retrieval path uses the documented `get(pathname, { access: "private" })` API of `@vercel/blob` 2.9.0. |
+| Atlas network access | Requires the owner's Atlas project (documented in `DEPLOY.md` §6). |
+| Background Sync retry while the app is closed | Chromium-only API; requires a real installed PWA on a physical device. The `window online` fallback used by all browsers was verified live. |
+
+## Summary (this phase)
+
+| Category | Total | Pass | Fail | Blocked |
+|---|---|---|---|---|
+| Checkpoint bugs found and fixed | 9 | 9 | 0 | 0 |
+| Vercel configuration tests | 15 | 15 | 0 | 0 |
+| Vercel-path backend tests | 18 | 18 | 0 | 0 |
+| Full `npm test` suite | 67 | 67 | 0 | 0 |
+| Production build | PASS | — | — | — |
+| Production smoke test steps | 9 | 9 | 0 | 0 |
+| Live browser checks | 7 | 7 | 0 | 0 |
+| Live external services (Vercel/Blob/Atlas dashboard) | 4 | — | — | 4 |
+
+**Combined with Phase 1: 67 automated tests PASS, 0 FAIL; 16 production smoke/browser checks PASS; 4 items blocked pending real Vercel/Atlas credentials.**

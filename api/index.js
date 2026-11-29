@@ -1,29 +1,36 @@
 /**
  * Vercel Function entry point for FieldMesh API.
  *
- * This module creates an Express app configured for Vercel and exports it.
- * Vercel automatically routes /api/* requests to this function.
+ * This module creates an Express app configured for Vercel and exports it as
+ * the default handler. Vercel serves this function at /api, and the rewrite
+ * in vercel.json routes every /api/* request to it.
  *
  * Key Vercel-specific adaptations:
- * - Session cookies use secure:true, sameSite:"none" for cross-origin support
- * - MongoDB connection is reused across warm invocations via mongoose singleton
- * - Static file serving is not needed (handled by Vercel CDN)
+ * - The MongoDB connection is awaited once at cold start and reused across
+ *   warm invocations (module-level state stays alive between requests).
+ * - The session store reuses the Mongoose connection pool (see server/app.js).
+ * - Session cookies use secure:true + sameSite:"none" (see server/cookieConfig.js).
+ * - Static file serving is not needed here; the React build is served by the
+ *   Vercel CDN (see vercel.json).
  */
 
 import "dotenv/config";
-import mongoose from "mongoose";
 import { createApp, ensureConnection } from "../server/app.js";
 
-// Ensure database connection before handling requests
 const mongoUri = process.env.MONGO_URI;
-if (mongoUri) {
-  // Start connection in the background (will be reused)
-  ensureConnection(mongoUri).catch(err => {
-    console.error("MongoDB connection error:", err.message);
-  });
+if (!mongoUri) {
+  throw new Error("MONGO_URI is required. Set it in the Vercel project environment variables.");
 }
 
-// Create app configured for Vercel
+// Ensure the database connection before handling requests. Top-level await
+// guarantees the session store can borrow the connected client below, and the
+// connection is reused across warm invocations.
+await ensureConnection(mongoUri).catch(error => {
+  console.error("MongoDB connection failed on cold start:", error.message);
+  throw error;
+});
+
+// Create app configured for Vercel (secure cross-platform session cookies)
 const app = createApp({ isVercel: true });
 
 // Export the Express app as the default handler
