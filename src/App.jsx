@@ -354,7 +354,8 @@ function App() {
           workOrderId: selected.id,
           mutationId: crypto.randomUUID(),
           baseVersion: selected.version,
-          snapshot
+          snapshot,
+          photoIds: newPhotos.map(photo => photo.id)
         },
         photos: newPhotos,
         optimisticOrder

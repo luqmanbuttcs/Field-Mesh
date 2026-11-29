@@ -711,3 +711,47 @@ test("an unauthenticated server response stops the loop but keeps every mutation
   assert.equal((await getOutbox()).length, 2, "mutations survive the session loss");
   assert.ok(await getPhoto("p-1"), "photos survive the session loss");
 });
+
+// ── 16. Offline photo linkage across an app restart ───────────────────────────
+// Regression for the release-verification finding: saveFieldWork() built the
+// enqueueFieldUpdate draft WITHOUT photoIds, so the photos were stored in the
+// photos store but the outbox entry never referenced them. The queued photos
+// vanished from the UI after a reload, were never delivered to the server and
+// were never cleaned up — silent photo loss on every offline save with photos.
+
+test("photos attached offline stay linked to their queued mutation across an app restart and sync after reconnection", async () => {
+  freshBrowserStorage();
+  const photos = [makePhoto("p-1", "first.jpg"), makePhoto("p-2", "second.jpg")];
+  const entry = await queueThroughSaveFlow({ mutationId: "m-1", photos });
+
+  assert.deepEqual(entry.photoIds, ["p-1", "p-2"],
+    "enqueueFieldUpdate must reference every stored photo id on the created entry");
+
+  // Simulate an app restart: all state is re-read from IndexedDB exactly like
+  // App.jsx does after a reload (readLocal + the queued-photo effect).
+  const persisted = await getOutbox();
+  const queued = persisted.find(item => item.mutationId === "m-1");
+  assert.ok(queued, "the mutation survives the restart");
+  assert.deepEqual(queued.photoIds, ["p-1", "p-2"], "photo links survive the restart");
+  assert.deepEqual(
+    (await Promise.all(queued.photoIds.map(id => getPhoto(id)))).map(photo => photo?.name),
+    ["first.jpg", "second.jpg"],
+    "every linked photo blob is still present after the restart"
+  );
+
+  // Reconnect: the sync engine delivers exactly those photos to the server.
+  const respond = makeServerRespond();
+  const events = [];
+  await runOutboxSync({
+    storage: { getOutbox, getPhoto, putOutbox, acknowledgeOutboxMutation },
+    submit: (item, delivered) => respond(item, delivered),
+    photoToDataUrl,
+    onEvent: event => events.push(event)
+  });
+
+  assert.deepEqual(events.map(event => event.type), ["synced"]);
+  assert.deepEqual(respond.calls[0].photos.map(photo => photo.name), ["first.jpg", "second.jpg"],
+    "the queued photos are delivered to the server after reconnection");
+  assert.equal((await getOutbox()).length, 0, "the acknowledged mutation is removed");
+  assert.equal(await getPhoto("p-1"), undefined, "delivered photos are cleaned up");
+});

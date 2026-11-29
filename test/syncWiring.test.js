@@ -80,6 +80,20 @@ test("sw.js no longer duplicates the sync loop with its own non-atomic success p
   assert.doesNotMatch(source, /addEventListener\("fetch"/, "no unexpected fetch handler in the worker");
 });
 
+test("App.jsx passes the attached photo ids into the enqueueFieldUpdate draft (guards the offline photo-loss bug)", () => {
+  // Release-verification finding: the draft omitted photoIds, so attached
+  // photos were stored in IndexedDB but never referenced by the outbox entry —
+  // they vanished from the UI after a reload, were never uploaded and were
+  // never cleaned up. The draft and the photo records must travel together.
+  const source = read("../src/App.jsx");
+  const call = source.match(/enqueueFieldUpdate\(\{[\s\S]*?\n\s{6}\}\);/);
+  assert.ok(call, "App.jsx calls enqueueFieldUpdate in saveFieldWork");
+  assert.match(call[0], /draft:\s*\{[\s\S]*?photoIds:\s*newPhotos\.map\(photo => photo\.id\)/,
+    "the draft must carry photoIds derived from the same photos that are stored");
+  assert.match(call[0], /photos:\s*newPhotos/,
+    "the photo blobs must be stored in the same transaction as the entry");
+});
+
 test("offlineDb exports the four atomic helpers the sync flows rely on", () => {
   for (const helper of ["enqueueFieldUpdate", "acknowledgeOutboxMutation", "resolveQueuedWorkOrderConflict", "replaceCachedData"]) {
     assert.ok(offlineDbExports.includes(helper), `${helper} is exported`);
