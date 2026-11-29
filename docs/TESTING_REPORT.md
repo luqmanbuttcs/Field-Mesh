@@ -165,7 +165,7 @@ npx playwright test
 | Responsive CSS review | 8 viewports | 8 | 0 | 0 |
 | Live browser / offline tests | 6 | 0 | 0 | 6 |
 
-**51 checks executed — 51 PASS, 0 FAIL, 6 BLOCKED (require live browser or external service).**
+**51 automated checks executed — 51 PASS, 0 FAIL** (13 syntax checks + 6 unit tests + 28 backend integration tests + 4 build checks); 8 responsive CSS viewports reviewed by code inspection; **6 live browser/offline checks BLOCKED** (require a running browser or external service). *Total recorded checks: 65.*
 
 ---
 
@@ -300,4 +300,128 @@ Production build served by `npm start`; screenshots stored under `screens/` in t
 | Live browser checks | 7 | 7 | 0 | 0 |
 | Live external services (Vercel/Blob/Atlas dashboard) | 4 | — | — | 4 |
 
-**Combined with Phase 1: 67 automated tests PASS, 0 FAIL; 16 production smoke/browser checks PASS; 4 items blocked pending real Vercel/Atlas credentials.**
+**Combined with Phase 1: 67 automated tests PASS, 0 FAIL; 16 production smoke/browser checks PASS; 4 items blocked pending real Vercel/Atlas credentials.** *(Automated-suite total superseded by Phase 3 below: the full suite is 91 automated tests as of commit `b31513c`.)*
+
+---
+
+# Phase 3 — Atomic frontend synchronization engine (2026-11-29, commit `b31513c`)
+
+Executed against `feat/offline-first-mvp` at commit `b31513c` ("fix: atomic frontend synchronization engine with regression tests"). Every result in this phase was re-executed against that exact commit for this report; the outputs below are real command output, not projections.
+
+Verification environment: Node v24.22.3, npm 11.19.1, local MongoDB 8.0.4 on 127.0.0.1:27017. The database-backed suites derive the isolated `fieldmesh-test` database from `MONGO_URI` (never the production database) and run against the local mongod — no automated test connects to Atlas or any production service.
+
+## Implementation changes verified in commit `b31513c`
+
+| Change | Detail |
+|---|---|
+| New shared sync engine | `src/syncEngine.js` — one outbox sync loop used by both `App.jsx` and the service worker's Background Sync; every IndexedDB state change is delegated to the atomic `offlineDb.js` helpers (`enqueueFieldUpdate`, `acknowledgeOutboxMutation`, `resolveQueuedWorkOrderConflict`, `replaceCachedData`) |
+| Missing-import crash fixed | `App.jsx` called `putOutbox(conflicted)` / `putOutbox(failed)` without importing it from `src/offlineDb.js`, crashing the sync loop on 409 VERSION_CONFLICT and on retryable server errors. Fixed and permanently guarded by `test/syncWiring.test.js` |
+| Atomic success path | The non-atomic `putOrder` / `deleteOutbox` / `deletePhoto` sequences in `App.jsx` and `sw.js` were replaced with `acknowledgeOutboxMutation`, so outbox entries, delivered photos, cached work orders and baseVersions cannot fall out of step mid-sync (no duplicate submissions, no orphaned or prematurely deleted photos, no lost pending work) |
+| Atomic conflict resolution | Hand-rolled conflict handling replaced with `resolveQueuedWorkOrderConflict`; the engine never resubmits a mutation flagged for review |
+| Multiple pending mutations | `mergePending` and conflict detection handle several queued mutations per work order (latest snapshot, surfaced conflicts, photo union, chained baseVersions) |
+| Regression suites added | `test/frontendSync.test.js` (15 scenarios) and `test/syncWiring.test.js` (9 static wiring guards) |
+| Deployment docs corrected | `DEPLOY.md` requires a **PRIVATE** Vercel Blob store and documents the risk of broad (0.0.0.0/0) Atlas network access; `.env.example` documents exactly which variables Vercel needs (seed variables are local-only) |
+
+## New frontend sync regression tests — `test/frontendSync.test.js` (15 tests)
+
+Command: `node --test test/frontendSync.test.js` → exit code 0
+
+| # | Scenario | Status |
+|---|---|---|
+| 1 | A successful queued mutation acknowledges atomically (outbox cleared, photo delivered, cached order replaced) | PASS |
+| 2 | A 409 VERSION_CONFLICT keeps the mutation, its snapshot and its photos for review | PASS |
+| 3 | The conflict state persists in IndexedDB and blocks further sync attempts until resolved | PASS |
+| 4 | A retryable server error (503) marks the mutation for retry and the next sync resubmits it | PASS |
+| 5 | A failed mutation remains in the outbox with its baseVersion, snapshot and photos | PASS |
+| 6 | Resolving a conflict with the server version clears every queued mutation, deletes the queued photos and caches the server order | PASS |
+| 7 | Keeping local field work consolidates all queued mutations into one re-based entry with the photos retained, then syncs against the server version | PASS |
+| 8 | Multiple pending updates for the same work order sync in creation order with chained baseVersions | PASS |
+| 9 | Each acknowledgement rebases the remaining mutations of that work order to the server version | PASS |
+| 10 | A version jump during acknowledgement flags the next queued mutation as a conflict inside the same transaction | PASS |
+| 11 | Photo blobs are retained through offline and retryable failures and deleted only after the server confirms | PASS |
+| 12 | An outbox entry already applied by a crashed previous sync (duplicate acknowledgement) is cleared without inventing a conflict | PASS |
+| 13 | Rebasing after an acknowledgement leaves other work orders untouched | PASS |
+| 14 | An offline server error stops the sync loop so later mutations keep their original order in the queue | PASS |
+| 15 | An unauthenticated server response stops the loop but keeps every mutation for after re-login | PASS |
+
+**Result: 15/15 PASS, exit 0.** Both error-handling paths that previously crashed on the missing `putOutbox` import (409 conflict and retryable server error) are covered by scenarios 2–4.
+
+## New wiring guards — `test/syncWiring.test.js` (9 tests)
+
+Command: `node --test test/syncWiring.test.js` → exit code 0
+
+| # | Guard | Status |
+|---|---|---|
+| 1 | `src/App.jsx` imports every offlineDb helper it references (guards the missing `putOutbox` import bug) | PASS |
+| 2 | `src/App.jsx` never imports an offlineDb helper it does not use | PASS |
+| 3 | `src/App.jsx` delegates synchronization to the shared atomic sync engine | PASS |
+| 4 | `src/sw.js` imports every offlineDb helper it references (guards the missing `putOutbox` import bug) | PASS |
+| 5 | `src/sw.js` never imports an offlineDb helper it does not use | PASS |
+| 6 | `src/sw.js` delegates synchronization to the shared atomic sync engine | PASS |
+| 7 | `App.jsx` resolves conflicts through the atomic `resolveQueuedWorkOrderConflict` helper | PASS |
+| 8 | `sw.js` no longer duplicates the sync loop with its own non-atomic success path | PASS |
+| 9 | `offlineDb` exports the four atomic helpers the sync flows rely on | PASS |
+
+**Result: 9/9 PASS, exit 0.**
+
+## Re-verification of the full suite (this pass, against `b31513c`)
+
+Per-file breakdown; every command exited with code 0:
+
+| Test file | Tests | Pass | Fail | Exit code |
+|---|---|---|---|---|
+| `test/frontendSync.test.js` | 15 | 15 | 0 | 0 |
+| `test/syncWiring.test.js` | 9 | 9 | 0 | 0 |
+| `test/server.test.js` | 28 | 28 | 0 | 0 |
+| `test/vercelBackend.test.js` | 18 | 18 | 0 | 0 |
+| `test/vercelConfig.test.js` | 15 | 15 | 0 | 0 |
+| `test/workOrderStatus.test.js` + `test/outboxQueue.test.js` | 6 | 6 | 0 | 0 |
+| **Combined** | **91** | **91** | **0** | **0** |
+
+Combined command: `npm test` (Node built-in runner, all six test files together):
+
+```
+ℹ tests 91
+ℹ suites 0
+ℹ pass 91
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2116.604359
+```
+
+`npm test` terminated naturally with exit code 0 — no hanging process.
+
+Syntax re-check over the current module set (`node --check` on `server/index.js`, `server/db.js`, `server/app.js`, `server/cookieConfig.js`, `server/photoStorage.js`, `server/seed.js`, `server/middleware/auth.js`, `server/models/{Organization,User,WorkOrder}.js`, `server/routes/{auth,workOrders}.js`, `shared/workOrderStatus.js`, `api/index.js`): all 14 files parse cleanly.
+
+Command: `npm run build` → exit code 0. Vite 8.4.0, 63 modules transformed; PWA v2.0.0 (`injectManifest` mode), 7 precache entries (496.99 KiB), `dist/sw.js`, `dist/registerSW.js`, `dist/manifest.webmanifest` generated, service-worker registration auto-injected into `dist/index.html`. The non-blocking `inlineDynamicImports` deprecation warning remains and stays documented (Phase 2).
+
+## Automated tests vs. live deployment / external integration tests
+
+The checks in this report belong to exactly two categories. They are not equivalent and must not be conflated:
+
+**Category A — Automated tests (executed in this environment; evidence above).** Unit tests, static wiring guards, integration tests against the local mongod with an isolated `fieldmesh-test` database, Vercel configuration checks and the production build. Current status: **91/91 PASS, 0 FAIL, every command exits 0.**
+
+**Category B — Live deployment and external integration tests (NOT executed — BLOCKED).** These require credentials, dashboards, online services or physical hardware outside this environment. None of them has ever been run end-to-end against the real services, and none is claimed as passing:
+
+| Live / external check | Status | Blocker |
+|---|---|---|
+| Live Vercel deployment | **BLOCKED** | Requires the repository owner to import the project in the Vercel dashboard and authenticate (no Vercel credentials available in this environment). All local verification of the deployment configuration is complete; remaining steps are documented in `DEPLOY.md`. |
+| Real Vercel Blob upload/retrieval (private store) | **BLOCKED** | Requires the connected PRIVATE Blob store's `BLOB_READ_WRITE_TOKEN`, which Vercel injects only on a real deployment. Configuration-level coverage exists in `test/vercelConfig.test.js`; the authenticated retrieval path uses the documented `get(pathname, { access: "private" })` API of `@vercel/blob` 2.9.0 — but no byte has ever been uploaded to or fetched from a real Blob store. |
+| Production Atlas connectivity | **BLOCKED** | Requires the owner's Atlas project and its network-access configuration (documented in `DEPLOY.md`). Automated tests only ever touch the local mongod. |
+| Background Sync while the installed application is closed | **BLOCKED** | Chromium-only API; requires a real installed PWA on a physical device. The `window online` fallback used by all browsers was verified live in Phase 2 (offline reload → reconnect). |
+
+## Summary (this phase)
+
+| Category | Total | Pass | Fail | Blocked |
+|---|---|---|---|---|
+| New frontend sync regression tests (`frontendSync.test.js`) | 15 | 15 | 0 | 0 |
+| New wiring guards (`syncWiring.test.js`) | 9 | 9 | 0 | 0 |
+| Re-verified existing suites (`server` 28, `vercelBackend` 18, `vercelConfig` 15, `workOrderStatus`+`outboxQueue` 6) | 67 | 67 | 0 | 0 |
+| **Full automated suite (`npm test`)** | **91** | **91** | **0** | **0** |
+| Syntax re-check (14 modules) | 14 | 14 | 0 | 0 |
+| Production build (`npm run build`) | PASS | — | — | — |
+| Live deployment / external integrations | 4 | 0 | 0 | **4** |
+
+**Current authoritative totals as of commit `b31513c`: 91 automated tests PASS, 0 FAIL, natural exit code 0; production build PASS; the four live deployment / external integration checks remain BLOCKED and have not been executed.**
