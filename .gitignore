@@ -1,0 +1,12 @@
+node_modules/
+.npm-cache/
+dist/
+.env
+.env.*
+!.env.example
+server/uploads/*
+!server/uploads/.gitkeep
+npm-debug.log*
+.DS_Store
+test/*.txt
+test/*.tap
