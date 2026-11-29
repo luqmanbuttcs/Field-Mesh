@@ -1,20 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, api } from "./api.js";
+import { createTechnicianForm } from "./workOrderForm.js";
+import { workOrderStatusLabels } from "../shared/workOrderStatus.js";
 import {
-  clearLocalWorkspace, deleteOutbox, deletePhoto, getMeta, getOrders,
-  getOutbox, getPhoto, getTeam, putMeta, putOrder, putOutbox, putPhoto, putTeam,
-  unlockLocalWorkspace
+  clearLocalWorkspace, deleteOutbox, deletePhoto, enqueueFieldUpdate,
+  getMeta, getOrders, getOutbox, getPhoto, getTeam, putMeta, putOrder,
+  putTeam, unlockLocalWorkspace, replaceCachedData
 } from "./offlineDb.js";
 
-const statusLabels = { scheduled: "Scheduled", in_progress: "In progress", completed: "Complete" };
+const statusLabels = workOrderStatusLabels;
 const statusClass = { scheduled: "status-scheduled", in_progress: "status-progress", completed: "status-complete" };
 
 function initials(name = "") {
   return name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join("").toUpperCase();
-}
-
-function formFrom(order) {
-  return { status: order.status === "scheduled" ? "in_progress" : order.status, notes: order.notes || "", checklist: order.checklist.map(item => ({ ...item })) };
 }
 
 function mergePending(remoteOrders, outbox) {
@@ -119,7 +117,7 @@ function App() {
   const [orders, setOrders] = useState([]);
   const [team, setTeam] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
-  const [form, setForm] = useState({ status: "in_progress", notes: "", checklist: [] });
+  const [form, setForm] = useState({ status: "scheduled", notes: "", checklist: [] });
   const [photos, setPhotos] = useState([]);
   const [pendingCount, setPendingCount] = useState(0);
   const [outboxRevision, setOutboxRevision] = useState(0);
@@ -135,6 +133,7 @@ function App() {
   const [newOrder, setNewOrder] = useState({ title: "", site: "", instructions: "", dueAt: "", assignedTo: "" });
 
   const selected = useMemo(() => orders.find(order => order.id === selectedId) || null, [orders, selectedId]);
+  const statusForOrder = order => user?.role === "technician" && order.id === selectedId ? form.status : order.status;
   const displayOrders = orders;
   const totals = useMemo(() => ({
     active: orders.filter(order => order.status !== "completed").length,
@@ -213,9 +212,14 @@ function App() {
       ]);
       const queue = await getOutbox();
       const merged = mergePending(workOrders, queue);
+      // Atomically replace the cached orders and team so stale records from a
+      // different browser session or a different user cannot survive.
+      await replaceCachedData({
+        user: currentUser,
+        workOrders: merged,
+        team: people.users ?? undefined
+      });
       if (people.users) setTeam(people.users);
-      await Promise.all(merged.map(putOrder));
-      if (people.users) await Promise.all(people.users.map(putTeam));
       setOrders(merged);
       setSelectedId(current => current && merged.some(order => order.id === current) ? current : merged[0]?.id || null);
       setConnected(true);
@@ -259,7 +263,7 @@ function App() {
   }, [readLocal, refreshFromServer]);
 
   useEffect(() => {
-    if (selected) setForm(formFrom(selected));
+    if (selected) setForm(createTechnicianForm(selected));
     setPhotos([]);
   }, [selectedId]);
 
@@ -322,28 +326,35 @@ function App() {
     if (!selected || user.role !== "technician") return;
     setSaving(true); setBanner("");
     try {
-      const existing = (await getOutbox()).find(item => item.workOrderId === selected.id);
-      const photoIds = [...(existing?.photoIds || [])];
-      for (const photo of photos) {
-        await putPhoto({ id: photo.id, workOrderId: selected.id, blob: photo.blob, name: photo.name });
-        photoIds.push(photo.id);
-      }
       const snapshot = {
         status: form.status,
         notes: form.notes,
         checklist: form.checklist.map(item => ({ id: item.id, done: item.done }))
       };
-      const entry = {
-        mutationId: crypto.randomUUID(), workOrderId: selected.id,
-        baseVersion: existing?.baseVersion ?? selected.version,
-        snapshot, photoIds, state: "pending", createdAt: Date.now()
+      const newPhotos = photos.map(photo => ({
+        id: photo.id, workOrderId: selected.id, blob: photo.blob, name: photo.name
+      }));
+      const optimisticOrder = {
+        ...selected, ...snapshot,
+        syncState: "pending",
+        checklist: form.checklist
       };
-      await putOutbox(entry);
+      // Use the atomic enqueueFieldUpdate which correctly chains baseVersion and
+      // writes to outbox, photos, and workOrders stores in a single transaction.
+      const entry = await enqueueFieldUpdate({
+        draft: {
+          workOrderId: selected.id,
+          mutationId: crypto.randomUUID(),
+          baseVersion: selected.version,
+          snapshot
+        },
+        photos: newPhotos,
+        optimisticOrder
+      });
       setOutboxRevision(revision => revision + 1);
-      const optimistic = { ...selected, ...snapshot, syncState: "pending" };
-      await putOrder(optimistic);
-      setOrders(current => current.map(order => order.id === optimistic.id ? optimistic : order));
-      setPendingCount((await getOutbox()).length); setPhotos([]);
+      setOrders(current => current.map(order => order.id === optimisticOrder.id ? optimisticOrder : order));
+      setPendingCount((await getOutbox()).length);
+      setPhotos([]);
       setBanner(navigator.onLine ? "Update saved on this device. Syncing now…" : "Update saved on this device and waiting to sync.");
       if (navigator.onLine) await syncQueue();
     } catch (error) {
@@ -388,7 +399,7 @@ function App() {
       await deleteOutbox(entry.mutationId);
       await Promise.all(entry.photoIds.map(deletePhoto));
       setOrders(current => current.map(order => order.id === entry.workOrderId ? entry.serverSnapshot : order));
-      setForm(formFrom(entry.serverSnapshot));
+      setForm(createTechnicianForm(entry.serverSnapshot));
       setBanner("The newer server version is now on this device.");
     } else {
       const retry = { ...entry, baseVersion: entry.serverSnapshot.version, state: "pending", serverSnapshot: undefined };
@@ -443,7 +454,7 @@ function App() {
             <div className="orders-list">
               {!orders.length ? <div className="empty-state"><span className="empty-illustration"><Icon name="clipboard" size={25}/></span><h3>No work orders yet</h3><p>{user.role === "manager" ? "Create the first assignment for your team." : "Your manager’s new assignments will appear here."}</p>{user.role === "manager" && <button className="button button-secondary" onClick={() => setCreateOpen(true)}><Icon name="plus"/>Create an assignment</button>}</div> : orders.map((order, index) => <button key={order.id} className={`order-row ${selectedId === order.id ? "order-selected" : ""}`} onClick={() => setSelectedId(order.id)}>
                 <span className={`order-index ${index % 3 === 1 ? "index-alt" : ""}`}>{String(index + 1).padStart(2, "0")}</span><span className="order-main"><b>{order.title}</b><small>{order.site}{user.role === "manager" ? ` · ${order.assignedName}` : ""}</small></span>
-                <span className="order-meta"><span className={`status-badge ${statusClass[order.status]}`}>{order.syncState === "conflict" ? "Review needed" : statusLabels[order.status]}</span><small>{order.dueAt ? new Date(order.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "No due date"}</small></span><Icon name="chevron" size={17}/>
+                <span className="order-meta"><span className={`status-badge ${statusClass[statusForOrder(order)]}`}>{order.syncState === "conflict" ? "Review needed" : statusLabels[statusForOrder(order)]}</span><small>{order.dueAt ? new Date(order.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "No due date"}</small></span><Icon name="chevron" size={17}/>
               </button>)}
             </div>
             <div className="list-foot"><span>{connected ? "Showing the latest assignments" : "Showing assignments saved on this device"}</span><button onClick={() => refreshFromServer(user)} disabled={!connected || syncing}>{syncing ? "Refreshing…" : "Refresh"}<span>↻</span></button></div>
@@ -451,12 +462,12 @@ function App() {
 
           <aside className="detail-panel">
             {!selected ? <div className="detail-empty"><div className="detail-empty-icon"><Icon name="clipboard" size={25}/></div><h3>Choose a work order</h3><p>Select an assignment to see its instructions and progress.</p></div> : <>
-              <div className="detail-header"><div><span className="eyebrow">ASSIGNMENT DETAILS</span><div className="detail-title-row"><h2>{selected.title}</h2><span className={`status-badge ${statusClass[selected.status]}`}>{statusLabels[selected.status]}</span></div><p className="detail-site">{selected.site}</p></div><span className="priority-mark" title="Standard priority">•••</span></div>
+              <div className="detail-header"><div><span className="eyebrow">ASSIGNMENT DETAILS</span><div className="detail-title-row"><h2>{selected.title}</h2><span className={`status-badge ${statusClass[statusForOrder(selected)]}`}>{statusLabels[statusForOrder(selected)]}</span></div><p className="detail-site">{selected.site}</p></div><span className="priority-mark" title="Standard priority">•••</span></div>
               <div className="detail-info"><div><span className="info-label">ASSIGNED TO</span><b><span className="mini-avatar">{initials(selected.assignedName)}</span>{selected.assignedName}</b></div><div><span className="info-label">DUE DATE</span><b>{selected.dueAt ? new Date(selected.dueAt).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }) : "No due date"}</b></div></div>
               <div className="instructions-box"><span className="info-label">SITE INSTRUCTIONS</span><p>{selected.instructions || "No additional instructions. Follow your standard safety procedure."}</p></div>
               {user.role === "technician" ? <form className="field-form" onSubmit={saveFieldWork}>
                 <div className="checklist-title"><div><span className="info-label">FIELD CHECKLIST</span><b>{form.checklist.filter(item => item.done).length} of {form.checklist.length} complete</b></div><progress className="checklist-progress" value={form.checklist.filter(item => item.done).length} max={form.checklist.length || 1} aria-label="Checklist progress"/></div>
-                <label className="field-status">WORK STATUS<select value={form.status} onChange={event => setForm(current => ({ ...current, status: event.target.value }))}><option value="in_progress">In progress</option><option value="completed">Complete</option></select></label>
+                <label className="field-status">WORK STATUS<select value={form.status} onChange={event => setForm(current => ({ ...current, status: event.target.value }))}><option value="scheduled">Scheduled</option><option value="in_progress">In Progress</option><option value="completed">Completed</option></select></label>
                 <div className="checklist-items">{form.checklist.map(item => <label className={`check-row ${item.done ? "check-done" : ""}`} key={item.id}><input type="checkbox" checked={item.done} onChange={event => setForm(current => ({ ...current, checklist: current.checklist.map(check => check.id === item.id ? { ...check, done: event.target.checked } : check) }))}/><span className="fake-check"><Icon name="check" size={13}/></span><span>{item.label}</span></label>)}</div>
                 <label className="notes-label">FIELD NOTES<textarea rows="3" maxLength="3000" value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} placeholder="Record a reading, observation, or follow-up…"/></label>
                 <div className="evidence-header"><span className="info-label">PHOTO EVIDENCE</span><small>Up to 3 photos</small></div>

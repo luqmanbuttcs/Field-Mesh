@@ -1,75 +1,256 @@
 # FieldMesh
 
-FieldMesh is an offline-first MERN field-operations MVP for a facility-maintenance team. A manager assigns a work order; a technician can open it, complete the inspection checklist, add notes and photos, and save the update without a connection.
+FieldMesh is an offline-first field-operations platform built for facility-maintenance teams. A manager creates and assigns work orders; a technician can open them, work through the inspection checklist, add notes and photographs, and save updates without a network connection. When connectivity returns, all changes synchronise automatically.
 
-## How offline work is stored
+## Features
 
-- The service worker precaches the app shell so the interface can reopen offline after the first connected visit.
-- IndexedDB stores the user's cached assignments, checklist edits, notes, queued photos, and sync outbox. The service worker does not cache private API responses.
-- The app retries queued changes when it opens and when the browser reports a connection again. Browsers with Background Sync can retry while the app is closed; the feature is optional because support varies.
-- Each update has a unique mutation ID and a server version. The API applies retries once and returns a conflict if another update changed that work order. The technician can keep their field update or use the server version.
-- Sign in online once per browser profile before going into the field. Logging out clears the local workspace and its unsynced changes after confirmation.
+- **Manager dashboard** — create work orders, assign technicians, monitor progress, review field notes and photographs
+- **Technician workspace** — view assigned work, complete checklists, add notes and photo evidence, change work status
+- **Offline-first** — the application shell caches on first visit; assignments and queued updates survive page reload and app restart without a connection
+- **Synchronisation engine** — unique mutation IDs, server-side idempotency, ordered retry, duplicate prevention, and automatic recovery when connectivity returns
+- **Conflict detection** — revision-based version tracking; stale updates are flagged and the technician can choose to keep their field work or accept the server state
+- **Work-order lifecycle** — Scheduled → In Progress → Completed; invalid status regressions are blocked on both client and server
+- **PWA** — installable on supported mobile and desktop browsers; runs standalone
+- **Security** — bcrypt password hashing, HttpOnly session cookies, role-based API authorization, organization-level data isolation, login rate limiting, Helmet security headers, Zod input validation, file-type and file-size enforcement on uploads
 
-Offline access is limited to information already loaded on that browser. Browser storage can be cleared or evicted, and it is not encrypted by this project. Do not use a shared device without logging out. The service worker requires HTTPS, except on `localhost` during development.
+## Technology stack
 
-## Stack and scope
+| Layer | Technology |
+|---|---|
+| Frontend | React 19, Vite 8, Workbox (PWA) |
+| Backend | Node.js 24, Express 5 |
+| Database | MongoDB (Atlas or local), Mongoose 9 |
+| Sessions | express-session + connect-mongo |
+| Local storage | IndexedDB (browser) |
+| Validation | Zod |
+| Security | bcryptjs, helmet, express-rate-limit |
+| Testing | Node.js built-in test runner, supertest |
 
-- React + Vite PWA client
-- Express + Node.js API
-- MongoDB + Mongoose data and session stores
-- HttpOnly cookie sessions, role checks, organization scoping, request validation, security headers, and login rate limiting
+## Project structure
 
-The MVP includes one seeded organization, manager and technician roles, work-order creation and assignment, an inspection checklist, notes, photo evidence, offline storage, sync, and conflict resolution. Registration, billing, recurring maintenance, custom forms, asset lifecycle, and advanced reports are deferred.
+```
+Field-Mesh/
+├── server/
+│   ├── index.js          — Express application entry point
+│   ├── db.js             — Mongoose connection helper
+│   ├── seed.js           — Demo organization and account seed
+│   ├── middleware/
+│   │   └── auth.js       — requireAuth / requireManager middleware
+│   ├── models/
+│   │   ├── Organization.js
+│   │   ├── User.js
+│   │   └── WorkOrder.js
+│   ├── routes/
+│   │   ├── auth.js       — login, me, logout
+│   │   └── workOrders.js — CRUD and sync routes
+│   └── uploads/          — Uploaded photograph files
+├── shared/
+│   └── workOrderStatus.js — Canonical status values and transition rules
+├── src/
+│   ├── App.jsx           — Single-page application
+│   ├── api.js            — Fetch wrapper for all API calls
+│   ├── app.css           — Responsive stylesheet
+│   ├── main.jsx          — React entry point
+│   ├── offlineDb.js      — IndexedDB helpers and atomic transactions
+│   ├── outboxQueue.js    — Outbox entry creation and version rebasing
+│   ├── sw.js             — Service worker (Workbox, injectManifest)
+│   └── workOrderForm.js  — Technician form initialisation
+├── test/
+│   ├── server.test.js    — Backend integration tests (supertest)
+│   ├── workOrderStatus.test.js — Status lifecycle unit tests
+│   └── outboxQueue.test.js     — Outbox queue unit tests
+├── docs/
+│   └── TESTING_REPORT.md — Detailed test log
+├── public/
+│   └── fieldmesh.svg     — Application icon
+├── .env.example          — Environment variable template
+├── index.html
+├── package.json
+└── vite.config.js
+```
 
-## Run locally
+## Prerequisites
 
-Requirements: Node.js 20 or newer and a MongoDB instance (local MongoDB or MongoDB Atlas).
+- **Node.js** 20 or newer (tested on v24.21.0)
+- **npm** 10 or newer (tested on v11.19.0)
+- **MongoDB** — MongoDB Atlas free tier (M0) or a local MongoDB instance
 
-1. Install packages:
+## Installation
 
-   ```sh
-   npm install
+```powershell
+npm install
+```
+
+## Environment configuration
+
+Copy `.env.example` to `.env` and fill in the values. Never commit `.env`.
+
+```powershell
+Copy-Item .env.example .env
+```
+
+| Variable | Description |
+|---|---|
+| `NODE_ENV` | `development` or `production` |
+| `PORT` | API port (default `5000`) |
+| `MONGO_URI` | Full MongoDB connection string including database name |
+| `SESSION_SECRET` | Random string of at least 32 characters |
+| `SESSION_MAX_AGE_HOURS` | Session lifetime in hours (default `8`) |
+| `ORGANIZATION_NAME` | Display name for the demo organization |
+| `SEED_MANAGER_EMAIL` | Email address for the demo manager account |
+| `SEED_MANAGER_PASSWORD` | Password for the demo manager (at least 12 characters) |
+| `SEED_TECH_EMAIL` | Email address for the demo technician account |
+| `SEED_TECH_PASSWORD` | Password for the demo technician (at least 12 characters) |
+
+Generate a session secret with PowerShell:
+
+```powershell
+node --input-type=module -e "import { randomBytes } from 'node:crypto'; console.log(randomBytes(48).toString('base64url'))"
+```
+
+## MongoDB Atlas connection
+
+1. Create a free M0 cluster at [cloud.mongodb.com](https://cloud.mongodb.com).
+2. Add a database user with read/write access.
+3. Allow your IP address (or `0.0.0.0/0` for development) in Network Access.
+4. Copy the connection string from **Connect → Drivers** and set it as `MONGO_URI` in `.env`. Include the database name in the URI, for example:
+   ```
+   mongodb+srv://username:password@cluster.mongodb.net/fieldmesh?retryWrites=true&w=majority
    ```
 
-2. Copy `.env.example` to `.env`. Set `MONGO_URI`, a random `SESSION_SECRET` of at least 32 characters, and manager/technician passwords of at least 12 characters. Keep `.env` private.
+## Database seeding
 
-   PowerShell can generate a session secret with:
+Seed the demo organization and two accounts:
 
-   ```powershell
-   node --input-type=module -e "import { randomBytes } from 'node:crypto'; console.log(randomBytes(48).toString('base64url'))"
-   ```
+```powershell
+npm run seed
+```
 
-3. Seed the demo organization and two accounts:
+The seed script is idempotent — running it again will not create duplicate users or organizations. It will print confirmation when complete:
 
-   ```sh
-   npm run seed
-   ```
+```
+Seeded manager manager@fieldmesh.local and technician tech@fieldmesh.local for Northstar Facilities.
+```
 
-4. Start the development server:
+## Development startup
 
-   ```sh
-   npm run dev
-   ```
+Start both the Express API and the Vite development server simultaneously:
 
-   Open the Vite URL shown in the terminal. Sign in with the email and password values from `.env`.
+```powershell
+npm run dev
+```
 
-For an offline-capable production build, run `npm run build`, set `NODE_ENV=production`, then run `npm start`. Open the site once while connected so the service worker can install the app shell. On a phone, host it over HTTPS; `localhost` is the only HTTP exception used for local development.
+- Vite client: `http://localhost:5173`
+- API: `http://localhost:5000`
 
-## API outline
+Vite proxies `/api` requests to the Express server automatically.
 
-- `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
-- `GET /api/work-orders`, `POST /api/work-orders` (manager)
-- `GET /api/work-orders/team` (manager)
-- `POST /api/work-orders/:id/sync` (assigned technician)
-- `GET /api/work-orders/:id/photos/:photoId` (authorized team member)
+To start only the server or only the client:
 
-Uploaded evidence is kept in `server/uploads/` and referenced in MongoDB. A deployed instance needs persistent disk or a storage service before it can safely retain evidence across server replacement.
+```powershell
+npm run dev:server
+npm run dev:client
+```
 
-## Offline smoke-through
+## Production build and startup
 
-1. Sign in as a technician while connected and open the assigned work order.
-2. Disable the network, change the checklist/status, add a note and optionally a photo, then save.
-3. Reload the app while offline; the assignment and waiting update should still be visible.
-4. Restore the network. The app should sync automatically while open, or through Background Sync where supported. The manager sees the saved update after refreshing.
+```powershell
+npm run build
+$env:NODE_ENV = "production"
+npm start
+```
 
-Run `npm run build` to create the production client bundle and service worker.
+The production server serves the compiled React application from `dist/` and the API from the same port (`5000` by default). Open `http://localhost:5000`.
+
+**Note:** The service worker requires HTTPS in production (except on `localhost`). For a deployed instance, place the application behind a reverse proxy with TLS.
+
+## Demo accounts
+
+After seeding, sign in with the credentials you configured in `.env`:
+
+| Role | Email | Notes |
+|---|---|---|
+| Manager | `SEED_MANAGER_EMAIL` value | Full dashboard, work order creation |
+| Technician | `SEED_TECH_EMAIL` value | Field workspace, assigned orders only |
+
+## PWA installation
+
+1. Open the application in Chrome, Edge, or another supported browser.
+2. The browser will offer an **Install** prompt in the address bar or a system prompt.
+3. Accept to install FieldMesh as a standalone application.
+4. On mobile, use **Add to Home Screen** in the browser menu.
+
+The service worker installs during the first connected visit and caches the application shell and static assets. After installation, the application will open offline.
+
+## Offline testing
+
+1. Sign in as a technician while connected to the internet.
+2. Open the assigned work order and check that it loads.
+3. In Chrome DevTools → Network, select **Offline** (or disconnect your network adapter).
+4. Reload the page. The application should reopen from the service worker cache.
+5. Update the checklist, change the status, add a field note, and optionally attach a photograph.
+6. Press **Save offline update**. The update is stored in IndexedDB with `syncState: pending`.
+7. Reload while still offline. The pending update and checklist changes should still be visible.
+8. Restore the network connection. The application detects online status and syncs automatically.
+9. Refresh the manager's browser. The updated status and notes should now be visible.
+
+## Synchronisation behaviour
+
+- Each saved field update is assigned a unique `mutationId` and stored in the IndexedDB **outbox**.
+- When online, the client sends queued mutations to `POST /api/work-orders/:id/sync` in creation order.
+- The server checks the mutation's `baseVersion` against the current document version. If they match, the update is applied and the version is incremented.
+- Duplicate `mutationId` values are ignored (idempotent).
+- Successfully synced mutations are removed from the outbox.
+- Photo blobs are stored in IndexedDB until synced, then deleted locally after server confirmation.
+
+## Conflict resolution
+
+A conflict arises when:
+
+1. Device A downloads version N of a work order and goes offline.
+2. Device B updates the same order online; the server advances it to version N+1.
+3. Device A reconnects and tries to sync based on version N.
+
+The server returns HTTP 409 with `code: VERSION_CONFLICT` and the current server state. FieldMesh displays a conflict card in the technician workspace. The technician can:
+
+- **Use server** — discard the local update and accept the server state.
+- **Keep my field work** — rebase the local update against the latest server version and retry the sync.
+
+No conflicting data is silently discarded.
+
+## Running tests
+
+Unit and backend integration tests:
+
+```powershell
+# Unit tests only (no network required)
+node --test test/workOrderStatus.test.js test/outboxQueue.test.js
+
+# Backend integration tests (requires MONGO_URI in .env)
+node --test test/server.test.js
+
+# All tests
+npm test
+```
+
+The integration tests use a separate `fieldmesh-test` database derived from your `MONGO_URI`. They never modify the production database.
+
+## Troubleshooting
+
+**Server fails to start with "MONGO_URI is required"**
+Set `MONGO_URI` in your `.env` file and ensure dotenv loads it.
+
+**Server fails to start with "Set SESSION_SECRET"**
+Generate a random secret of at least 32 characters and set it in `.env`.
+
+**Work orders do not appear after refresh**
+Ensure `NODE_ENV` is set correctly. In development, the client runs on port 5173 and proxies API calls to port 5000; in production, both are served from port 5000. If you have leftover IndexedDB data from a different account or session, signing out and signing back in will clear local storage and fetch fresh server data.
+
+**Service worker not activating**
+Run `npm run build` before testing production mode. The service worker is generated by Vite + Workbox during the build and is not available in development.
+
+**npm audit reports vulnerabilities**
+The four reported moderate vulnerabilities are in `glob` and `minimatch` within `workbox-build`, a build-time-only dependency. They are not reachable at runtime. The only available automated fix downgrades `vite-plugin-pwa` to a breaking version. These can be safely ignored until `vite-plugin-pwa` releases an updated dependency chain.
+
+**Photographs are lost after server restart**
+Uploaded photographs are stored in `server/uploads/`. This directory is excluded from Git. For a production deployment, mount this directory on persistent storage or configure an object storage service (e.g. S3) and update the upload and retrieval routes accordingly.

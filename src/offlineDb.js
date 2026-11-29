@@ -1,6 +1,7 @@
 const DATABASE = "fieldmesh-offline";
 const VERSION = 1;
 const STORES = ["meta", "workOrders", "outbox", "photos", "team"];
+import { createFieldUpdateEntry, rebaseQueuedEntries } from "./outboxQueue.js";
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -30,9 +31,9 @@ async function transact(storeNames, mode, operation) {
       reject(error);
       return;
     }
-    transaction.oncomplete = () => resolve(result?.result);
-    transaction.onerror = () => reject(transaction.error);
-    transaction.onabort = () => reject(transaction.error || new Error("Local storage transaction was cancelled."));
+    transaction.oncomplete = () => { db.close(); resolve(result?.result); };
+    transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Local storage transaction was cancelled.")); };
   });
 }
 
@@ -56,6 +57,106 @@ export const putPhoto = photo => request(["photos"], "photos", "readwrite", "put
 export const deletePhoto = id => request(["photos"], "photos", "readwrite", "delete", id);
 export const getTeam = () => request(["team"], "team", "readonly", "getAll");
 export const putTeam = person => request(["team"], "team", "readwrite", "put", person);
+
+export function enqueueFieldUpdate({ draft, photos, optimisticOrder }) {
+  const dbPromise = openDatabase();
+  return dbPromise.then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction(["outbox", "photos", "workOrders"], "readwrite");
+    const outbox = transaction.objectStore("outbox");
+    let entry;
+    const readQueue = outbox.getAll();
+
+    readQueue.onsuccess = () => {
+      entry = createFieldUpdateEntry({ ...draft, existingEntries: readQueue.result });
+      for (const photo of photos) transaction.objectStore("photos").put(photo);
+      outbox.put(entry);
+      transaction.objectStore("workOrders").put(optimisticOrder);
+    };
+    readQueue.onerror = () => transaction.abort();
+    transaction.oncomplete = () => { db.close(); resolve(entry); };
+    transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Local field update was cancelled.")); };
+  }));
+}
+
+export function acknowledgeOutboxMutation(entry, serverOrder) {
+  const dbPromise = openDatabase();
+  return dbPromise.then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction(["outbox", "photos", "workOrders"], "readwrite");
+    const outbox = transaction.objectStore("outbox");
+    const queueRequest = outbox.getAll();
+
+    queueRequest.onsuccess = () => {
+      const queue = queueRequest.result;
+      const rebased = rebaseQueuedEntries(queue, {
+        workOrderId: entry.workOrderId,
+        afterCreatedAt: entry.createdAt,
+        serverVersion: serverOrder.version
+      });
+      outbox.delete(entry.mutationId);
+      (entry.photoIds || []).forEach(id => transaction.objectStore("photos").delete(id));
+      transaction.objectStore("workOrders").put(serverOrder);
+
+      for (const updated of rebased) {
+        if (updated !== queue.find(item => item.mutationId === updated.mutationId)) outbox.put(updated);
+      }
+
+      if (serverOrder.version !== entry.baseVersion + 1) {
+        const next = rebased
+          .filter(item => item.workOrderId === entry.workOrderId && item.createdAt > entry.createdAt && item.state !== "conflict")
+          .sort((left, right) => left.createdAt - right.createdAt)[0];
+        if (next) outbox.put({ ...next, state: "conflict", serverSnapshot: serverOrder });
+      }
+    };
+    queueRequest.onerror = () => transaction.abort();
+    transaction.oncomplete = () => { db.close(); resolve(); };
+    transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Sync acknowledgement was cancelled.")); };
+  }));
+}
+
+export function resolveQueuedWorkOrderConflict({ workOrderId, choice, serverSnapshot, mutationId, createdAt }) {
+  const dbPromise = openDatabase();
+  return dbPromise.then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction(["outbox", "photos", "workOrders"], "readwrite");
+    const outbox = transaction.objectStore("outbox");
+    const queueRequest = outbox.getAll();
+    let resultOrder = serverSnapshot;
+
+    queueRequest.onsuccess = () => {
+      const entries = queueRequest.result
+        .filter(entry => entry.workOrderId === workOrderId)
+        .sort((left, right) => left.createdAt - right.createdAt);
+      const photos = [...new Set(entries.flatMap(entry => entry.photoIds || []))];
+      entries.forEach(entry => outbox.delete(entry.mutationId));
+
+      if (choice === "server") {
+        photos.forEach(id => transaction.objectStore("photos").delete(id));
+      } else {
+        const latest = entries.at(-1);
+        if (latest) {
+          const entry = {
+            mutationId,
+            workOrderId,
+            baseVersion: serverSnapshot.version,
+            snapshot: latest.snapshot,
+            photoIds: photos,
+            state: "pending",
+            createdAt
+          };
+          outbox.put(entry);
+          resultOrder = { ...serverSnapshot, ...latest.snapshot, syncState: "pending" };
+        }
+      }
+
+      transaction.objectStore("workOrders").put(resultOrder);
+    };
+    queueRequest.onerror = () => transaction.abort();
+    transaction.oncomplete = () => { db.close(); resolve(resultOrder); };
+    transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Conflict resolution was cancelled.")); };
+  }));
+}
 
 export async function replaceCachedData({ user, workOrders, team }) {
   return transact(["meta", "workOrders", "team"], "readwrite", transaction => {

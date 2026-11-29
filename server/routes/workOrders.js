@@ -7,6 +7,7 @@ import { z } from "zod";
 import User from "../models/User.js";
 import WorkOrder from "../models/WorkOrder.js";
 import { requireAuth, requireManager } from "../middleware/auth.js";
+import { WORK_ORDER_STATUSES, canTransitionWorkOrderStatus, workOrderStatusLabels } from "../../shared/workOrderStatus.js";
 
 const router = Router();
 const uploadDirectory = fileURLToPath(new URL("../uploads/", import.meta.url));
@@ -25,7 +26,7 @@ const photoSchema = z.object({
 const syncSchema = z.object({
   mutationId: z.string().uuid(),
   baseVersion: z.number().int().min(1),
-  status: z.enum(["in_progress", "completed"]),
+  status: z.enum(WORK_ORDER_STATUSES),
   notes: z.string().trim().max(3000),
   checklist: z.array(z.object({ id: z.string().min(1).max(80), done: z.boolean() })).max(30),
   photos: z.array(photoSchema).max(3).default([])
@@ -138,6 +139,9 @@ router.post("/:id/sync", async (req, res, next) => {
       await order.populate("assignedTo", "name");
       return res.status(409).json({ code: "VERSION_CONFLICT", error: "This work order changed elsewhere.", server: serialize(order) });
     }
+    if (!canTransitionWorkOrderStatus(order.status, status)) {
+      return res.status(400).json({ error: `Work order status cannot move from ${workOrderStatusLabels[order.status]} to ${workOrderStatusLabels[status]}.` });
+    }
     const checklistIds = new Set(order.checklist.map(item => item.id));
     if (checklist.some(item => !checklistIds.has(item.id))) return res.status(400).json({ error: "The checklist no longer matches this work order." });
     if (status === "completed" && order.checklist.some(item => !(checklist.find(candidate => candidate.id === item.id)?.done ?? item.done))) {
@@ -171,7 +175,7 @@ router.post("/:id/sync", async (req, res, next) => {
       organizationId: req.user.organizationId,
       version: baseVersion,
       appliedMutationIds: { $ne: mutationId }
-    }, changes, { new: true, runValidators: true }).populate("assignedTo", "name");
+    }, changes, { returnDocument: "after", runValidators: true }).populate("assignedTo", "name");
 
     if (!updated) {
       await Promise.all(createdFiles.map(file => unlink(path.join(uploadDirectory, file)).catch(() => {})));
