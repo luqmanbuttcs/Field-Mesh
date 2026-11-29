@@ -1,16 +1,13 @@
 import { Router } from "express";
-import { randomUUID } from "node:crypto";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import User from "../models/User.js";
 import WorkOrder from "../models/WorkOrder.js";
 import { requireAuth, requireManager } from "../middleware/auth.js";
 import { WORK_ORDER_STATUSES, canTransitionWorkOrderStatus, workOrderStatusLabels } from "../../shared/workOrderStatus.js";
+import { storePhoto, retrievePhoto, cleanupPhotos } from "../photoStorage.js";
 
 const router = Router();
-const uploadDirectory = fileURLToPath(new URL("../uploads/", import.meta.url));
+
 const createSchema = z.object({
   title: z.string().trim().min(3).max(140),
   site: z.string().trim().min(2).max(140),
@@ -18,11 +15,13 @@ const createSchema = z.object({
   dueAt: z.string().datetime().nullable().optional(),
   assignedTo: z.string().regex(/^[a-f\d]{24}$/i)
 });
+
 const photoSchema = z.object({
   name: z.string().trim().min(1).max(120),
   type: z.enum(["image/jpeg", "image/png", "image/webp"]),
   data: z.string().max(4_200_000)
 });
+
 const syncSchema = z.object({
   mutationId: z.string().uuid(),
   baseVersion: z.number().int().min(1),
@@ -55,7 +54,7 @@ function serialize(order) {
 }
 
 function decodeImage(photo) {
-  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(photo.data);
+  const match = /^data:(image\/(jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(photo.data);
   if (!match || match[1] !== photo.type) throw new Error("Invalid image data.");
   const buffer = Buffer.from(match[2], "base64");
   if (buffer.length > 3 * 1024 * 1024) throw new Error("Each photo must be 3 MB or smaller.");
@@ -64,8 +63,7 @@ function decodeImage(photo) {
   const isWebp = buffer.length > 12 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP";
   const valid = (photo.type === "image/jpeg" && isJpeg) || (photo.type === "image/png" && isPng) || (photo.type === "image/webp" && isWebp);
   if (!valid) throw new Error("The photo content does not match its file type.");
-  const extension = photo.type === "image/jpeg" ? "jpg" : photo.type === "image/png" ? "png" : "webp";
-  return { buffer, extension };
+  return { buffer, mimeType: photo.type };
 }
 
 router.use(requireAuth);
@@ -120,7 +118,7 @@ router.post("/", requireManager, async (req, res, next) => {
 });
 
 router.post("/:id/sync", async (req, res, next) => {
-  const createdFiles = [];
+  const storedPhotos = [];
   try {
     if (req.user.role !== "technician") return res.status(403).json({ error: "Only assigned technicians can submit field updates." });
     if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ error: "Work order not found." });
@@ -149,15 +147,11 @@ router.post("/:id/sync", async (req, res, next) => {
     }
     if (order.photos.length + photos.length > 3) return res.status(400).json({ error: "A work order can have up to three photos." });
 
-    const storedPhotos = [];
+    // Store photos using the abstraction layer
     for (const photo of photos) {
-      const { buffer, extension } = decodeImage(photo);
-      const id = randomUUID();
-      const fileName = `${id}.${extension}`;
-      await mkdir(uploadDirectory, { recursive: true });
-      await writeFile(path.join(uploadDirectory, fileName), buffer, { flag: "wx" });
-      createdFiles.push(fileName);
-      storedPhotos.push({ id, fileName, mimeType: photo.type, originalName: path.basename(photo.name).slice(0, 120) });
+      const { buffer, mimeType } = decodeImage(photo);
+      const stored = await storePhoto(buffer, mimeType, photo.name);
+      storedPhotos.push(stored);
     }
 
     const nextChecklist = order.checklist.map(item => {
@@ -170,6 +164,7 @@ router.post("/:id/sync", async (req, res, next) => {
       $push: { appliedMutationIds: { $each: [mutationId], $slice: -100 } }
     };
     if (storedPhotos.length) changes.$push.photos = { $each: storedPhotos };
+
     const updated = await WorkOrder.findOneAndUpdate({
       _id: order._id,
       organizationId: req.user.organizationId,
@@ -178,14 +173,18 @@ router.post("/:id/sync", async (req, res, next) => {
     }, changes, { returnDocument: "after", runValidators: true }).populate("assignedTo", "name");
 
     if (!updated) {
-      await Promise.all(createdFiles.map(file => unlink(path.join(uploadDirectory, file)).catch(() => {})));
+      // Clean up uploaded photos on conflict
+      await cleanupPhotos(storedPhotos.map(p => p.fileName));
       const latest = await WorkOrder.findOne({ _id: order._id, organizationId: req.user.organizationId }).populate("assignedTo", "name");
       if (latest?.appliedMutationIds.includes(mutationId)) return res.json({ workOrder: serialize(latest), duplicate: true });
       return res.status(409).json({ code: "VERSION_CONFLICT", error: "This work order changed elsewhere.", server: serialize(latest) });
     }
     res.json({ workOrder: serialize(updated) });
   } catch (error) {
-    await Promise.all(createdFiles.map(file => unlink(path.join(uploadDirectory, file)).catch(() => {})));
+    // Clean up uploaded photos on error
+    if (storedPhotos.length) {
+      await cleanupPhotos(storedPhotos.map(p => p.fileName));
+    }
     if (error instanceof Error && /Invalid image|Each photo|photo content/.test(error.message)) {
       return res.status(400).json({ error: error.message });
     }
@@ -195,18 +194,23 @@ router.post("/:id/sync", async (req, res, next) => {
 
 router.get("/:id/photos/:photoId", async (req, res, next) => {
   try {
-    if (!/^[a-f\d]{24}$/i.test(req.params.id) || !/^[a-f\d-]{36}$/i.test(req.params.photoId)) return res.status(404).json({ error: "Photo not found." });
+    if (!/^[a-f\d]{24}$/i.test(req.params.id) || !/^[a-f\d-]{36}$/i.test(req.params.photoId)) {
+      return res.status(404).json({ error: "Photo not found." });
+    }
     const order = await WorkOrder.findOne({ _id: req.params.id, organizationId: req.user.organizationId });
     if (!order || (req.user.role === "technician" && String(order.assignedTo) !== String(req.user._id))) {
       return res.status(404).json({ error: "Photo not found." });
     }
     const photo = order.photos.find(item => item.id === req.params.photoId);
     if (!photo) return res.status(404).json({ error: "Photo not found." });
+
+    // Retrieve photo using the abstraction layer
+    const result = await retrievePhoto(photo.fileName, photo.mimeType);
+    if (!result) return res.status(404).json({ error: "Photo not found." });
+
     res.setHeader("Cache-Control", "private, no-store");
-    res.type(photo.mimeType);
-    res.sendFile(path.join(uploadDirectory, photo.fileName), error => {
-      if (error && !res.headersSent) next(error);
-    });
+    res.type(result.mimeType);
+    res.send(result.buffer);
   } catch (error) {
     next(error);
   }
