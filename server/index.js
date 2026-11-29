@@ -5,10 +5,12 @@
  */
 
 import "dotenv/config";
+import express from "express";
 import mongoose from "mongoose";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp, ensureConnection } from "./app.js";
+import { resolvePhotoBackend } from "./photoStorage.js";
 
 const port = Number(process.env.PORT || 5000);
 const mongoUri = process.env.MONGO_URI;
@@ -19,6 +21,12 @@ await ensureConnection(mongoUri);
 
 // Create the Express app
 const app = createApp({ isVercel: false });
+
+try {
+  console.log(`Photo storage backend: ${resolvePhotoBackend()}.`);
+} catch (error) {
+  console.warn(`Photo storage backend unavailable: ${error.message}`);
+}
 
 // In production, serve the built frontend
 if (isProduction) {

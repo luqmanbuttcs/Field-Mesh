@@ -4,7 +4,7 @@ import User from "../models/User.js";
 import WorkOrder from "../models/WorkOrder.js";
 import { requireAuth, requireManager } from "../middleware/auth.js";
 import { WORK_ORDER_STATUSES, canTransitionWorkOrderStatus, workOrderStatusLabels } from "../../shared/workOrderStatus.js";
-import { storePhoto, retrievePhoto, cleanupPhotos } from "../photoStorage.js";
+import { storePhoto, retrievePhoto, cleanupPhotos, PhotoStorageConfigError } from "../photoStorage.js";
 
 const router = Router();
 
@@ -54,9 +54,10 @@ function serialize(order) {
 }
 
 function decodeImage(photo) {
+  // Capture groups: 1 = full MIME type, 2 = subtype, 3 = base64 payload.
   const match = /^data:(image\/(jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(photo.data);
   if (!match || match[1] !== photo.type) throw new Error("Invalid image data.");
-  const buffer = Buffer.from(match[2], "base64");
+  const buffer = Buffer.from(match[3], "base64");
   if (buffer.length > 3 * 1024 * 1024) throw new Error("Each photo must be 3 MB or smaller.");
   const isJpeg = buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
   const isPng = buffer.length > 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
@@ -187,6 +188,11 @@ router.post("/:id/sync", async (req, res, next) => {
     }
     if (error instanceof Error && /Invalid image|Each photo|photo content/.test(error.message)) {
       return res.status(400).json({ error: error.message });
+    }
+    if (error instanceof PhotoStorageConfigError) {
+      // 503 keeps the update in the device outbox; the technician can retry
+      // once photo storage is connected.
+      return res.status(503).json({ error: error.message });
     }
     next(error);
   }

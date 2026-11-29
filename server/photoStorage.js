@@ -2,29 +2,76 @@
  * Photo storage abstraction for FieldMesh.
  *
  * Supports two backends:
- * - Local filesystem (development / traditional hosting)
- * - Vercel Blob (production on Vercel)
+ * - Local filesystem (development / traditional hosting, `npm run dev`, `npm start`)
+ * - Vercel Blob (production on Vercel, private access)
  *
- * Photos are stored with private access and retrieved via authenticated API endpoints.
+ * Photos are stored with private access and retrieved only through the
+ * authenticated API endpoint (GET /api/work-orders/:id/photos/:photoId),
+ * so blob URLs are never exposed to clients.
+ *
+ * Backend selection (see resolvePhotoBackend):
+ * - PHOTO_STORAGE_BACKEND=vercel-blob|filesystem forces a backend.
+ * - Otherwise: on Vercel (VERCEL=1) with BLOB_READ_WRITE_TOKEN present,
+ *   photos go to Vercel Blob; everywhere else they go to the local
+ *   uploads/ directory (preserved for local development).
+ *
+ * The @vercel/blob SDK reads BLOB_READ_WRITE_TOKEN automatically. On Vercel
+ * this variable is injected when a Blob store is connected to the project
+ * (Project → Storage). For local Blob testing, set BLOB_READ_WRITE_TOKEN
+ * and PHOTO_STORAGE_BACKEND=vercel-blob in .env.
  */
 
 import { randomUUID } from "node:crypto";
 import { mkdir, unlink, writeFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { put, del, head } from "@vercel/blob";
+import { put, del, get } from "@vercel/blob";
 
-// Detect environment
-const isVercel = process.env.VERCEL === "1";
-const blobStoreId = process.env.VERCEL_BLOB_STORE_ID;
-
-// Local filesystem configuration
+// Local filesystem configuration (development backend).
+// Lives in server/uploads/ (gitignored via server/uploads/*) so that
+// `npm run dev` and `npm start` keep working from any working directory.
 const localUploadDirectory = fileURLToPath(
-  new URL("../uploads/", import.meta.url)
+  new URL("./uploads/", import.meta.url)
 );
 
 // Blob storage pathname prefix for photos
 const BLOB_PATH_PREFIX = "photos/";
+
+const IMAGE_MIME_EXTENSIONS = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+
+export class PhotoStorageConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PhotoStorageConfigError";
+  }
+}
+
+/**
+ * Decide which storage backend to use. Computed per call so tests and
+ * serverless invocations always observe current configuration.
+ *
+ * @returns {"vercel-blob" | "filesystem"}
+ */
+export function resolvePhotoBackend(env = process.env) {
+  const override = (env.PHOTO_STORAGE_BACKEND || "").trim().toLowerCase();
+  if (override === "vercel-blob" || override === "filesystem") return override;
+  const onVercel = env.VERCEL === "1";
+  if (onVercel) {
+    if (!env.BLOB_READ_WRITE_TOKEN) {
+      throw new PhotoStorageConfigError(
+        "Photo storage is not configured. Connect a Vercel Blob store to this project so BLOB_READ_WRITE_TOKEN is injected, or set PHOTO_STORAGE_BACKEND explicitly."
+      );
+    }
+    return "vercel-blob";
+  }
+  return "filesystem";
+}
+
+function assertImageMimeType(mimeType) {
+  if (!IMAGE_MIME_EXTENSIONS[mimeType]) {
+    throw new Error("Unsupported image type.");
+  }
+}
 
 /**
  * Store a photo buffer.
@@ -35,85 +82,77 @@ const BLOB_PATH_PREFIX = "photos/";
  * @returns {Promise<{id: string, fileName: string, mimeType: string, originalName: string}>}
  */
 export async function storePhoto(buffer, mimeType, originalName) {
+  assertImageMimeType(mimeType);
   const id = randomUUID();
-  const extension = mimeType === "image/jpeg" ? "jpg" :
-                   mimeType === "image/png" ? "png" : "webp";
+  const extension = IMAGE_MIME_EXTENSIONS[mimeType];
+  const original = path.basename(originalName || "").slice(0, 120) || "photo";
 
-  if (isVercel && blobStoreId) {
-    // Store in Vercel Blob with private access
+  if (resolvePhotoBackend() === "vercel-blob") {
+    // Store in Vercel Blob with private access. The SDK automatically
+    // authenticates with BLOB_READ_WRITE_TOKEN.
     const pathname = `${BLOB_PATH_PREFIX}${id}.${extension}`;
-    const blob = await put(pathname, buffer, {
+    await put(pathname, buffer, {
       access: "private",
       contentType: mimeType,
-      addRandomSuffix: false, // We use UUID for uniqueness
+      addRandomSuffix: false // UUID already guarantees uniqueness
     });
-
     return {
       id,
-      fileName: pathname, // Store pathname as fileName for blob
+      fileName: pathname, // blob pathname is persisted in MongoDB
       mimeType,
-      originalName: path.basename(originalName).slice(0, 120)
-    };
-  } else {
-    // Store in local filesystem
-    const fileName = `${id}.${extension}`;
-    await mkdir(localUploadDirectory, { recursive: true });
-    await writeFile(
-      path.join(localUploadDirectory, fileName),
-      buffer,
-      { flag: "wx" }
-    );
-
-    return {
-      id,
-      fileName,
-      mimeType,
-      originalName: path.basename(originalName).slice(0, 120)
+      originalName: original
     };
   }
+
+  // Store in local filesystem (preserved for local development)
+  const fileName = `${id}.${extension}`;
+  await mkdir(localUploadDirectory, { recursive: true });
+  await writeFile(
+    path.join(localUploadDirectory, fileName),
+    buffer,
+    { flag: "wx" }
+  );
+  return { id, fileName, mimeType, originalName: original };
+}
+
+async function bufferFromStream(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
 }
 
 /**
- * Retrieve a photo buffer.
+ * Retrieve a photo buffer (private, never exposed as a public URL).
  *
  * @param {string} fileName - The fileName stored in the database
- * @param {string} mimeType - MIME type for fallback if needed
+ * @param {string} mimeType - MIME type fallback if the store cannot provide one
  * @returns {Promise<{buffer: Buffer, mimeType: string} | null>}
  */
 export async function retrievePhoto(fileName, mimeType) {
-  if (isVercel && blobStoreId) {
-    // Retrieve from Vercel Blob
+  if (resolvePhotoBackend() === "vercel-blob") {
     try {
-      const blobInfo = await head(fileName);
-      if (!blobInfo) return null;
-
-      // Fetch the blob content
-      const response = await fetch(blobInfo.url, {
-        headers: {
-          Authorization: `Bearer ${process.env.VERCEL_BLOB_READ_WRITE_TOKEN}`
-        }
-      });
-
-      if (!response.ok) return null;
-
-      const arrayBuffer = await response.arrayBuffer();
+      // get() authenticates with BLOB_READ_WRITE_TOKEN and returns a stream;
+      // a missing blob resolves to null.
+      const result = await get(fileName, { access: "private" });
+      if (!result?.stream) return null;
       return {
-        buffer: Buffer.from(arrayBuffer),
-        mimeType: blobInfo.contentType || mimeType
+        buffer: await bufferFromStream(result.stream),
+        mimeType: result.blob?.contentType || mimeType
       };
     } catch (error) {
       console.error("Failed to retrieve blob:", error.message);
       return null;
     }
-  } else {
-    // Retrieve from local filesystem
-    try {
-      const filePath = path.join(localUploadDirectory, fileName);
-      const buffer = await readFile(filePath);
-      return { buffer, mimeType };
-    } catch {
-      return null;
-    }
+  }
+
+  // Retrieve from local filesystem
+  try {
+    // Guard against path traversal: file names are generated server-side.
+    const safeName = path.basename(fileName);
+    const buffer = await readFile(path.join(localUploadDirectory, safeName));
+    return { buffer, mimeType };
+  } catch {
+    return null;
   }
 }
 
@@ -124,7 +163,7 @@ export async function retrievePhoto(fileName, mimeType) {
  * @returns {Promise<void>}
  */
 export async function deletePhoto(fileName) {
-  if (isVercel && blobStoreId) {
+  if (resolvePhotoBackend() === "vercel-blob") {
     try {
       await del(fileName);
     } catch (error) {
@@ -132,7 +171,7 @@ export async function deletePhoto(fileName) {
     }
   } else {
     try {
-      await unlink(path.join(localUploadDirectory, fileName));
+      await unlink(path.join(localUploadDirectory, path.basename(fileName)));
     } catch {
       // Ignore errors if file doesn't exist
     }

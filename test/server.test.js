@@ -46,10 +46,11 @@ function buildApp(mongoUri) {
   app.disable("x-powered-by");
   app.use(helmet());
   app.use(express.json({ limit: "12mb" }));
+  const store = MongoStore.create({ mongoUrl: mongoUri, collectionName: "sessions", ttl: 3600 });
   app.use(session({
     name: "fieldmesh.sid",
     secret: "test-secret-at-least-32-characters-long",
-    store: MongoStore.create({ mongoUrl: mongoUri, collectionName: "sessions", ttl: 3600 }),
+    store,
     resave: false,
     saveUninitialized: false,
     cookie: { httpOnly: true, sameSite: "lax", secure: false, maxAge: 3600 * 1000 }
@@ -61,7 +62,7 @@ function buildApp(mongoUri) {
     if (res.headersSent) return;
     res.status(500).json({ error: error.message || "Something went wrong." });
   });
-  return app;
+  return { app, store };
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
@@ -75,7 +76,7 @@ const TECH_EMAIL = `tech-${runId}@test.local`;
 const TECH_PASSWORD = "techpassword123456";
 
 await connectDatabase(testUri);
-const app = buildApp(testUri);
+const { app, store } = buildApp(testUri);
 
 // Pre-authenticated persistent sessions (created once, reused across tests).
 const managerSession = supertest.agent(app);
@@ -443,6 +444,9 @@ test("unassigned technician cannot read another technician's work order photos",
 
 // ── Cleanup ───────────────────────────────────────────────────────────────────
 
-test("cleanup: disconnect database", async () => {
+test("cleanup: close session store and disconnect database", async () => {
+  // Close the connect-mongo store (it owns its own driver connection),
+  // otherwise the test process never exits.
+  await store.close();
   await mongoose.disconnect();
 });

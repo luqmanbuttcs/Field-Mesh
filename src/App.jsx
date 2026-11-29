@@ -42,15 +42,17 @@ async function compressPhoto(file) {
   if (!file.type.startsWith("image/")) throw new Error("Choose an image file.");
   if (file.size > 12 * 1024 * 1024) throw new Error("Choose a photo smaller than 12 MB.");
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, 1440 / Math.max(bitmap.width, bitmap.height));
+  const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(bitmap.width * scale);
   canvas.height = Math.round(bitmap.height * scale);
   canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.78));
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.75));
   if (!blob) throw new Error("This photo could not be prepared.");
-  if (blob.size > 2.5 * 1024 * 1024) throw new Error("The compressed photo is still too large. Try a smaller image.");
+  // Keep three queued photos under the 4.5 MB request limit of Vercel
+  // Functions when the outbox syncs after reconnecting.
+  if (blob.size > 1024 * 1024) throw new Error("This photo is too dense even after compression. Try a smaller image.");
   return blob;
 }
 
@@ -435,6 +437,7 @@ function App() {
         <div className={`connection-pill ${connected ? "is-online" : "is-offline"}`}><span className="connection-dot"/><span>{connected ? "Connected" : "Offline mode"}</span></div>
         {pendingCount > 0 && <button className="sync-pill" onClick={() => refreshFromServer(user)} disabled={!connected || syncing}><Icon name={syncing ? "clock" : "cloud"} size={15}/>{syncing ? "Syncing…" : `${pendingCount} waiting`}</button>}
         <div className="top-avatar" title={user.name}>{initials(user.name)}</div>
+        <button className="icon-button topbar-logout" onClick={handleLogout} aria-label="Log out" title="Log out"><Icon name="logout"/></button>
       </div></header>
 
       <div className="content-wrap">
