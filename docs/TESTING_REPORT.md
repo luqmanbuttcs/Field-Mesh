@@ -606,3 +606,29 @@ All eight viewport/role combinations measured `document.documentElement.scrollWi
 | External services (deployment, Blob, Atlas, device PWA) | 5 | 0 | 0 | **5** |
 
 **Current authoritative totals as of this phase (commit that carries the fix): 93 automated tests PASS, 0 FAIL, natural exit code 0; production build PASS; `npm audit` 0 vulnerabilities; all executable user workflows verified live in a real browser, including the full offline-first cycle with photographs and both conflict resolutions; 5 external-service checks remain BLOCKED and are not claimed as passing.**
+
+
+---
+
+# Phase 5 — Production branch promotion to GitHub main (2026-11-29)
+
+## GitHub merge result
+
+- Pull request: [#1 — Merge verified FieldMesh release into main](https://github.com/luqmanbuttcs/Field-Mesh/pull/1)
+- Source branch: `feat/offline-first-mvp` at `0f179efc6f08cb8cc5e7173a3a669889495d3ff7`
+- Target branch before merge: `main` at `48aaaf7820591b0251a39842b1241ce13fd0951e`
+- GitHub merge commit: `c3ffef4ab2c5b1c52a68ecf16b8bfc504cf8b597`
+- Merge method: normal merge commit; no force-push.
+- Conflicts: none.
+- Final application tree: `791f5b7042218b736ef50763f890985055c9b905`, identical on the merged `main` and source branch at merge time.
+- Source branch remains intact at `0f179efc6f08cb8cc5e7173a3a669889495d3ff7`.
+
+## Verification scope and limitation
+
+The Phase 4 release verification remains the authoritative test evidence for this exact application tree: 93/93 automated tests passed, production build passed, and `npm audit` reported 0 vulnerabilities. Phase 4 also documents the browser-based workflow checks and the external-service checks that remained blocked.
+
+A separate post-merge rerun of `npm test`, `npm run build`, and `npm audit` was attempted in the Z.ai environment but could not complete because its shell execution backend repeatedly returned session-level 403 errors. Therefore, this phase does **not** claim a new post-merge test execution. The GitHub merge introduced no application-tree changes: the merged tree SHA is identical to the Phase 4 source tree.
+
+## Deployment branch
+
+The official Vercel production branch is now `main`. `DEPLOY.md` has been updated accordingly. Live Vercel deployment, real private Blob upload/retrieval, production Atlas connectivity, closed-app Background Sync, and physical-device PWA checks remain external deployment tasks and are not claimed as passing.
