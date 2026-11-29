@@ -85,6 +85,7 @@ export function acknowledgeOutboxMutation(entry, serverOrder) {
     const transaction = db.transaction(["outbox", "photos", "workOrders"], "readwrite");
     const outbox = transaction.objectStore("outbox");
     const queueRequest = outbox.getAll();
+    let markedConflict = null;
 
     queueRequest.onsuccess = () => {
       const queue = queueRequest.result;
@@ -105,11 +106,17 @@ export function acknowledgeOutboxMutation(entry, serverOrder) {
         const next = rebased
           .filter(item => item.workOrderId === entry.workOrderId && item.createdAt > entry.createdAt && item.state !== "conflict")
           .sort((left, right) => left.createdAt - right.createdAt)[0];
-        if (next) outbox.put({ ...next, state: "conflict", serverSnapshot: serverOrder });
+        if (next) {
+          // The server state moved past this acknowledgement (for example the
+          // mutation was applied by a previous, crashed sync attempt). Flag the
+          // next queued mutation for review inside the SAME transaction.
+          markedConflict = { ...next, state: "conflict", serverSnapshot: serverOrder };
+          outbox.put(markedConflict);
+        }
       }
     };
     queueRequest.onerror = () => transaction.abort();
-    transaction.oncomplete = () => { db.close(); resolve(); };
+    transaction.oncomplete = () => { db.close(); resolve({ markedConflict }); };
     transaction.onerror = () => { db.close(); reject(transaction.error); };
     transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Sync acknowledgement was cancelled.")); };
   }));

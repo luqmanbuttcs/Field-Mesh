@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, api } from "./api.js";
 import { createTechnicianForm } from "./workOrderForm.js";
 import { workOrderStatusLabels } from "../shared/workOrderStatus.js";
+import { runOutboxSync } from "./syncEngine.js";
 import {
-  clearLocalWorkspace, deleteOutbox, deletePhoto, enqueueFieldUpdate,
-  getMeta, getOrders, getOutbox, getPhoto, getTeam, putMeta, putOrder,
-  putTeam, unlockLocalWorkspace, replaceCachedData
+  acknowledgeOutboxMutation, clearLocalWorkspace, enqueueFieldUpdate, getMeta,
+  getOrders, getOutbox, getPhoto, getTeam, putMeta, putOrder,
+  putOutbox, replaceCachedData, resolveQueuedWorkOrderConflict, unlockLocalWorkspace
 } from "./offlineDb.js";
 
 const statusLabels = workOrderStatusLabels;
@@ -16,16 +17,26 @@ function initials(name = "") {
 }
 
 function mergePending(remoteOrders, outbox) {
-  const byOrder = new Map(outbox.map(item => [item.workOrderId, item]));
+  // A work order can carry several queued mutations (one per offline save).
+  // The newest snapshot describes the accumulated field work; any conflict
+  // among the entries must surface as "Review needed".
+  const byOrder = new Map();
+  for (const item of outbox) {
+    const entries = byOrder.get(item.workOrderId);
+    if (entries) entries.push(item);
+    else byOrder.set(item.workOrderId, [item]);
+  }
   return remoteOrders.map(order => {
-    const pending = byOrder.get(order.id);
-    return pending ? {
+    const entries = byOrder.get(order.id);
+    if (!entries) return order;
+    const latest = [...entries].sort((left, right) => left.createdAt - right.createdAt).at(-1);
+    return {
       ...order,
-      status: pending.snapshot.status,
-      notes: pending.snapshot.notes,
-      checklist: pending.snapshot.checklist,
-      syncState: pending.state || "pending"
-    } : order;
+      status: latest.snapshot.status,
+      notes: latest.snapshot.notes,
+      checklist: latest.snapshot.checklist,
+      syncState: entries.some(entry => entry.state === "conflict") ? "conflict" : latest.state || "pending"
+    };
   });
 }
 
@@ -158,45 +169,36 @@ function App() {
     if (!navigator.onLine) { setConnected(false); return; }
     setSyncing(true);
     try {
-      const queue = (await getOutbox()).sort((a, b) => a.createdAt - b.createdAt);
-      for (const item of queue) {
-        if (item.state === "conflict") continue;
-        const queuedPhotos = await Promise.all(item.photoIds.map(async id => {
-          const photo = await getPhoto(id);
-          if (!photo) return null;
-          return { name: photo.name, type: photo.blob.type, data: await blobAsDataUrl(photo.blob) };
-        }));
-        try {
-          const result = await api.syncWorkOrder(item.workOrderId, {
-            mutationId: item.mutationId,
-            baseVersion: item.baseVersion,
-            ...item.snapshot,
-            photos: queuedPhotos.filter(Boolean)
-          });
-          await putOrder(result.workOrder);
-          await deleteOutbox(item.mutationId);
-          await Promise.all(item.photoIds.map(deletePhoto));
-          setOrders(current => current.map(order => order.id === result.workOrder.id ? result.workOrder : order));
-          setBanner("Field update synced successfully.");
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 409 && error.data?.server) {
-            const conflicted = { ...item, state: "conflict", serverSnapshot: error.data.server };
-            await putOutbox(conflicted);
-            setConflictEntry(conflicted);
+      // The shared engine (also used by the service worker) submits every
+      // mutation and acknowledges it through the atomic
+      // acknowledgeOutboxMutation helper — outbox entry, delivered photos and
+      // cached work order can never fall out of step.
+      await runOutboxSync({
+        storage: { getOutbox, getPhoto, putOutbox, acknowledgeOutboxMutation },
+        photoToDataUrl: blobAsDataUrl,
+        submit: (item, queuedPhotos) => api.syncWorkOrder(item.workOrderId, {
+          mutationId: item.mutationId,
+          baseVersion: item.baseVersion,
+          ...item.snapshot,
+          photos: queuedPhotos
+        }),
+        onEvent: event => {
+          if (event.type === "synced") {
+            setOrders(current => current.map(order => order.id === event.workOrder.id ? event.workOrder : order));
+            setBanner("Field update synced successfully.");
+          } else if (event.type === "conflict") {
+            setConflictEntry(event.entry);
+            setOrders(current => current.map(order => order.id === event.entry.workOrderId ? { ...order, syncState: "conflict" } : order));
             setBanner("A newer version needs your review. Your field update is still saved here.");
-            setOrders(current => current.map(order => order.id === item.workOrderId ? { ...order, syncState: "conflict" } : order));
-            continue;
-          }
-          if (error instanceof ApiError && error.status === 0) { setConnected(false); break; }
-          if (error instanceof ApiError && error.status === 401) {
+          } else if (event.type === "offline") {
+            setConnected(false);
+          } else if (event.type === "unauthenticated") {
             setBanner("Your saved work is safe. Sign in while connected to sync it.");
-            break;
+          } else if (event.type === "failed") {
+            setBanner(event.error?.message || "An update needs attention. It remains saved on this device.");
           }
-          const failed = { ...item, state: "error", error: error.message };
-          await putOutbox(failed);
-          setBanner(error.message || "An update needs attention. It remains saved on this device.");
         }
-      }
+      });
     } finally {
       const remaining = await getOutbox();
       setPendingCount(remaining.length);
@@ -273,9 +275,13 @@ function App() {
     let active = true;
     (async () => {
       if (!selectedId) { setConflictEntry(null); setQueuedPhotos([]); return; }
-      const item = (await getOutbox()).find(entry => entry.workOrderId === selectedId);
-      if (active) setConflictEntry(item?.state === "conflict" ? item : null);
-      const saved = await Promise.all((item?.photoIds || []).map(async id => {
+      // One work order can hold several queued mutations; prefer the conflict
+      // entry for review and show the photos of every queued mutation.
+      const entries = (await getOutbox()).filter(item => item.workOrderId === selectedId);
+      const conflicted = entries.find(item => item.state === "conflict");
+      if (active) setConflictEntry(conflicted || null);
+      const ids = [...new Set(entries.flatMap(item => item.photoIds || []))];
+      const saved = await Promise.all(ids.map(async id => {
         const photo = await getPhoto(id);
         if (!photo) return null;
         const preview = await blobAsDataUrl(photo.blob);
@@ -396,24 +402,27 @@ function App() {
   async function resolveConflict(choice) {
     const entry = (await getOutbox()).find(item => item.workOrderId === selectedId && item.state === "conflict");
     if (!entry) return;
+    // resolveQueuedWorkOrderConflict applies the decision atomically across ALL
+    // queued mutations of this work order: entries removed, photos kept (and
+    // re-queued) or deleted, cached work order updated — one transaction.
+    const resolved = await resolveQueuedWorkOrderConflict({
+      workOrderId: entry.workOrderId,
+      choice,
+      serverSnapshot: entry.serverSnapshot,
+      mutationId: crypto.randomUUID(),
+      createdAt: Date.now()
+    });
+    setOrders(current => current.map(order => order.id === entry.workOrderId ? resolved : order));
+    setConflictEntry(null);
     if (choice === "server") {
-      await putOrder(entry.serverSnapshot);
-      await deleteOutbox(entry.mutationId);
-      await Promise.all(entry.photoIds.map(deletePhoto));
-      setOrders(current => current.map(order => order.id === entry.workOrderId ? entry.serverSnapshot : order));
-      setForm(createTechnicianForm(entry.serverSnapshot));
+      setForm(createTechnicianForm(resolved));
       setBanner("The newer server version is now on this device.");
     } else {
-      const retry = { ...entry, baseVersion: entry.serverSnapshot.version, state: "pending", serverSnapshot: undefined };
-      await putOutbox(retry);
-      const optimistic = { ...entry.serverSnapshot, ...entry.snapshot, syncState: "pending" };
-      await putOrder(optimistic); setOrders(current => current.map(order => order.id === retry.workOrderId ? optimistic : order));
       setBanner("Keeping the field update and syncing it against the latest version.");
       await syncQueue();
     }
     setPendingCount((await getOutbox()).length);
     setOutboxRevision(revision => revision + 1);
-      setConflictEntry(null);
   }
 
   if (phase === "booting") return <div className="boot-screen"><span className="spinner"/><p>Opening your field workspace…</p></div>;

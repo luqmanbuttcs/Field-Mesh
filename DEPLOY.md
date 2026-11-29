@@ -42,8 +42,9 @@ No overrides are needed in the dashboard.
 ## 4. Create and connect the Vercel Blob store
 
 1. In the project, open the **Storage** tab → **Create Database** → **Blob**.
-2. Name it `fieldmesh-photos`, pick the region closest to your field teams, create it.
-3. Click **Connect Store** to this project and select all environments (Production, Preview, Development).
+2. Name it `fieldmesh-photos`, pick the region closest to your field teams.
+3. **Choose the PRIVATE access option** if the creation flow offers an access choice. This is required, not cosmetic: the application uploads every photo with `access: "private"` (see `server/photoStorage.js`), and `retrievePhoto` reads blobs back with private access through the authenticated endpoint `GET /api/work-orders/:id/photos/:photoId`. Field photos must never be reachable through a public or guessable blob URL — a public-access store would bypass the session check entirely. After creating the store you can confirm in **Storage → fieldmesh-photos** that it is private.
+4. Click **Connect Store** to this project and select all environments (Production, Preview, Development).
 
 Connecting the store injects `BLOB_READ_WRITE_TOKEN` automatically at deploy time — the exact variable the `@vercel/blob` SDK reads (see `server/photoStorage.js`). Do not define it manually in the dashboard.
 
@@ -81,6 +82,16 @@ Vercel Functions are a serverless platform: their egress IPs are dynamic and **n
 5. Optional hardening: set Atlas → Database Access so this user can only read/write the `fieldmesh` database, and enable Atlas auditing if your plan supports it.
 
 The connection is authenticated TLS (`mongodb+srv`), sessions are stored server-side in MongoDB (the browser only holds an opaque signed cookie), and no database credential ever reaches the client.
+
+### Understand the risk you are accepting with `0.0.0.0/0`
+
+Broad IP allow-listing is a deliberate trade-off, and it is worth being honest about what it means:
+
+- **The cluster's listener becomes reachable from the entire internet.** Anyone who discovers the cluster host (SRV hostnames are public via DNS) can attempt to authenticate. Your MongoDB version's network-facing code, not just your application, is now exposed to scanners.
+- **All network-level defense is gone.** With an allow-list, a leaked `MONGO_URI` (accidental commit, log line, screenshot) is immediately exploitable from anywhere. Without one, the attacker also needs a network path — that second lock is what you are giving up.
+- **Credential attacks become the only gate.** Brute-force and credential-stuffing attempts against your database user are the sole remaining barrier, so password quality and rotation stop being optional.
+
+Mitigations already required by this guide: a unique 20+ character password for a user that can only touch the `fieldmesh` database, TLS-only transport, and credentials stored exclusively in Vercel's encrypted environment variables. If your organization needs tighter control, the options are: Vercel Secure Compute (Enterprise) for static egress IPs that Atlas can allow-list, running the API on infrastructure with fixed egress, or a TCP proxy with a static IP in front of Atlas. For a small field team on Atlas M0/M2/M5, `0.0.0.0/0` plus the mitigations above is the accepted industry practice — but treat the database user's password as the sensitive asset it now is.
 
 ## 7. Deploy FieldMesh
 

@@ -1,6 +1,8 @@
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from "workbox-precaching";
 import { NavigationRoute, registerRoute } from "workbox-routing";
-import { deleteOutbox, deletePhoto, getOutbox, getPhoto, putOrder, putOutbox } from "./offlineDb.js";
+import { ApiError } from "./api.js";
+import { runOutboxSync } from "./syncEngine.js";
+import { acknowledgeOutboxMutation, getOutbox, getPhoto, putOutbox } from "./offlineDb.js";
 
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
@@ -21,41 +23,44 @@ async function tellClients(type) {
   clients.forEach(client => client.postMessage({ type }));
 }
 
+// Background Sync reuses the shared outbox engine (src/syncEngine.js), so the
+// service worker and the app sync identically: atomic acknowledgement via
+// acknowledgeOutboxMutation (mutation removed, delivered photos removed, cached
+// work order updated, later mutations rebased in one IndexedDB transaction),
+// conflict entries persisted through putOutbox, photos retained until the
+// server confirms the mutation.
 async function retryOutbox() {
-  const queue = (await getOutbox()).sort((a, b) => a.createdAt - b.createdAt);
-  for (const item of queue) {
-    if (item.state === "conflict") continue;
-    const photos = await Promise.all(item.photoIds.map(async id => {
-      const photo = await getPhoto(id);
-      return photo ? { name: photo.name, type: photo.blob.type, data: await imageAsDataUrl(photo.blob) } : null;
-    }));
-    let response;
-    try {
-      response = await fetch(`/api/work-orders/${encodeURIComponent(item.workOrderId)}/sync`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mutationId: item.mutationId, baseVersion: item.baseVersion, ...item.snapshot, photos: photos.filter(Boolean) })
-      });
-    } catch (error) {
-      throw error;
+  await runOutboxSync({
+    storage: { getOutbox, getPhoto, putOutbox, acknowledgeOutboxMutation },
+    photoToDataUrl: imageAsDataUrl,
+    submit: async (item, photos) => {
+      let response;
+      try {
+        response = await fetch(`/api/work-orders/${encodeURIComponent(item.workOrderId)}/sync`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mutationId: item.mutationId, baseVersion: item.baseVersion, ...item.snapshot, photos })
+        });
+      } catch {
+        throw new ApiError("No connection to the FieldMesh server.", 0, null);
+      }
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 401) throw new ApiError(result.error || "Sign in again to sync saved work.", 401, result);
+      if (response.status === 409 && result.server) throw new ApiError(result.error || "This work order changed elsewhere.", 409, result);
+      if (!response.ok) throw new ApiError(result.error || "The saved update needs attention.", response.status, result);
+      return result;
+    },
+    onEvent: event => {
+      if (event.type === "synced") tellClients("FIELDMESH_SYNC_COMPLETE");
+      else if (event.type === "conflict") tellClients("FIELDMESH_SYNC_CONFLICT");
+      else if (event.type === "offline") {
+        // Reject the sync event so the browser schedules another background
+        // sync attempt when connectivity returns.
+        throw new Error("Network unavailable while syncing the outbox. It will be retried.");
+      }
     }
-    if (response.status === 401) return;
-    const result = await response.json().catch(() => ({}));
-    if (response.status === 409 && result.server) {
-      await putOutbox({ ...item, state: "conflict", serverSnapshot: result.server });
-      await tellClients("FIELDMESH_SYNC_CONFLICT");
-      continue;
-    }
-    if (!response.ok) {
-      await putOutbox({ ...item, state: "error", error: result.error || "The saved update needs attention." });
-      continue;
-    }
-    await putOrder(result.workOrder);
-    await deleteOutbox(item.mutationId);
-    await Promise.all(item.photoIds.map(deletePhoto));
-    await tellClients("FIELDMESH_SYNC_COMPLETE");
-  }
+  });
 }
 
 self.addEventListener("sync", event => {
