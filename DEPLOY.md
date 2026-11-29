@@ -1,6 +1,6 @@
 # FieldMesh — Vercel Deployment Guide
 
-This guide takes the `feat/offline-first-mvp` branch from GitHub to a public HTTPS deployment with MongoDB Atlas and Vercel Blob photo storage. Nothing here is hypothetical configuration: every setting matches the code in this repository (`vercel.json`, `api/index.js`, `server/app.js`, `server/photoStorage.js`, `.env.example`).
+This guide takes the `main` branch from GitHub to a public HTTPS deployment with MongoDB Atlas and Vercel Blob photo storage. Nothing here is hypothetical configuration: every setting matches the code in this repository (`vercel.json`, `api/index.js`, `server/app.js`, `server/photoStorage.js`, `.env.example`).
 
 ## Architecture on Vercel
 
@@ -22,7 +22,7 @@ This guide takes the `feat/offline-first-mvp` branch from GitHub to a public HTT
 ## 2. Select the deployment branch
 
 1. In the imported project, open **Settings → Git**.
-2. Under **Production Branch**, select `feat/offline-first-mvp`.
+2. Under **Production Branch**, select `main`.
 3. Leave "Deploy Hooks" and every-branch previews as you prefer; previews are safe because each deployment gets the same environment variables.
 
 ## 3. Build settings
@@ -95,7 +95,7 @@ Mitigations already required by this guide: a unique 20+ character password for 
 
 ## 7. Deploy FieldMesh
 
-1. Click **Deploy** in the Vercel project (or push any commit to `feat/offline-first-mvp`).
+1. Click **Deploy** in the Vercel project (or push any commit to `main`).
 2. Watch the build log: `npm ci` → `vite build` (generates `dist/`, service worker `sw.js`, `manifest.webmanifest`) → function bundling for `api/index.js`.
 3. When it finishes, Vercel shows a URL like `https://field-mesh-<team>.vercel.app`. All further pushes to the branch trigger automatic production deployments.
 
