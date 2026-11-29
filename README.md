@@ -180,7 +180,7 @@ The production server serves the compiled React application from `dist/` and the
 FieldMesh deploys to Vercel as a static Vite frontend plus a single Express serverless function:
 
 - `vercel.json` builds the frontend (`npm run build` → `dist/`) and rewrites `/api/*` to the `api/index.js` function before any SPA fallback applies.
-- Photographs are stored in a private Vercel Blob store (`BLOB_READ_WRITE_TOKEN` is injected automatically when a store is connected) and served only through the authenticated photo endpoint.
+- Photographs are stored in a private Vercel Blob store (OIDC-connected stores inject `BLOB_STORE_ID` with Vercel-managed authentication; legacy stores inject `BLOB_READ_WRITE_TOKEN` — both are recognized automatically when a store is connected) and served only through the authenticated photo endpoint.
 - MongoDB Atlas network access, environment variables, Blob wiring and post-deployment test plans are documented step by step in **[DEPLOY.md](DEPLOY.md)**.
 
 All local commands keep working unchanged.

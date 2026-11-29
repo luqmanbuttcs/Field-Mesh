@@ -89,19 +89,58 @@ function withEnv(overrides, run) {
 }
 
 test("photo storage selects Vercel Blob on Vercel when a Blob token exists", () => {
-  withEnv({ VERCEL: "1", BLOB_READ_WRITE_TOKEN: "test-token" }, () => {
+  withEnv({ VERCEL: "1", BLOB_READ_WRITE_TOKEN: "test-token", BLOB_STORE_ID: undefined }, () => {
+    assert.equal(resolvePhotoBackend(), "vercel-blob");
+  });
+});
+
+test("photo storage selects Vercel Blob on Vercel for an OIDC-connected store (BLOB_STORE_ID, no static token)", () => {
+  withEnv({ VERCEL: "1", BLOB_STORE_ID: "store_abcd1234", BLOB_READ_WRITE_TOKEN: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
+    // OIDC-connected stores are Vercel's current default: the runtime injects
+    // BLOB_STORE_ID plus a managed OIDC token, so no static token is needed.
+    assert.equal(resolvePhotoBackend(), "vercel-blob");
+  });
+});
+
+test("photo storage selects Vercel Blob when both OIDC and legacy static credentials exist", () => {
+  withEnv({ VERCEL: "1", BLOB_STORE_ID: "store_abcd1234", BLOB_READ_WRITE_TOKEN: "test-token", PHOTO_STORAGE_BACKEND: undefined }, () => {
     assert.equal(resolvePhotoBackend(), "vercel-blob");
   });
 });
 
 test("photo storage throws a config error on Vercel without a Blob token", () => {
-  withEnv({ VERCEL: "1", BLOB_READ_WRITE_TOKEN: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
+  withEnv({ VERCEL: "1", BLOB_READ_WRITE_TOKEN: undefined, BLOB_STORE_ID: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
     assert.throws(() => resolvePhotoBackend(), PhotoStorageConfigError);
   });
 });
 
+test("photo storage treats whitespace-only Blob credentials as missing", () => {
+  withEnv({ VERCEL: "1", BLOB_STORE_ID: "   ", BLOB_READ_WRITE_TOKEN: "  ", PHOTO_STORAGE_BACKEND: undefined }, () => {
+    assert.throws(() => resolvePhotoBackend(), PhotoStorageConfigError);
+  });
+});
+
+test("the missing-config error names both OIDC and legacy credential variables", () => {
+  withEnv({ VERCEL: "1", BLOB_STORE_ID: undefined, BLOB_READ_WRITE_TOKEN: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
+    assert.throws(
+      () => resolvePhotoBackend(),
+      (error) => error instanceof PhotoStorageConfigError &&
+        /BLOB_STORE_ID/.test(error.message) &&
+        /BLOB_READ_WRITE_TOKEN/.test(error.message)
+    );
+  });
+});
+
 test("photo storage falls back to the local filesystem outside Vercel", () => {
-  withEnv({ VERCEL: undefined, BLOB_READ_WRITE_TOKEN: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
+  withEnv({ VERCEL: undefined, BLOB_READ_WRITE_TOKEN: undefined, BLOB_STORE_ID: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
+    assert.equal(resolvePhotoBackend(), "filesystem");
+  });
+});
+
+test("BLOB_STORE_ID alone outside Vercel does not switch away from the local filesystem", () => {
+  // Outside the Vercel runtime no managed OIDC token exists, so a stray
+  // BLOB_STORE_ID must NOT activate the blob backend for local development.
+  withEnv({ VERCEL: undefined, BLOB_STORE_ID: "store_abcd1234", BLOB_READ_WRITE_TOKEN: undefined, PHOTO_STORAGE_BACKEND: undefined }, () => {
     assert.equal(resolvePhotoBackend(), "filesystem");
   });
 });

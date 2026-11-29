@@ -339,7 +339,9 @@ test("malformed photo payloads are rejected with clear errors", async () => {
 
 test("missing Blob configuration surfaces as 503 with an actionable message", async () => {
   const savedToken = process.env.BLOB_READ_WRITE_TOKEN;
+  const savedStoreId = process.env.BLOB_STORE_ID;
   delete process.env.BLOB_READ_WRITE_TOKEN;
+  delete process.env.BLOB_STORE_ID;
   delete process.env.PHOTO_STORAGE_BACKEND;
   process.env.VERCEL = "1";
   try {
@@ -366,6 +368,7 @@ test("missing Blob configuration surfaces as 503 with an actionable message", as
     delete process.env.VERCEL;
     process.env.PHOTO_STORAGE_BACKEND = "filesystem";
     if (savedToken !== undefined) process.env.BLOB_READ_WRITE_TOKEN = savedToken;
+    if (savedStoreId !== undefined) process.env.BLOB_STORE_ID = savedStoreId;
   }
 });
 

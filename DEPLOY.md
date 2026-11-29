@@ -46,12 +46,14 @@ No overrides are needed in the dashboard.
 3. **Choose the PRIVATE access option** if the creation flow offers an access choice. This is required, not cosmetic: the application uploads every photo with `access: "private"` (see `server/photoStorage.js`), and `retrievePhoto` reads blobs back with private access through the authenticated endpoint `GET /api/work-orders/:id/photos/:photoId`. Field photos must never be reachable through a public or guessable blob URL — a public-access store would bypass the session check entirely. After creating the store you can confirm in **Storage → fieldmesh-photos** that it is private.
 4. Click **Connect Store** to this project and select all environments (Production, Preview, Development).
 
-Connecting the store injects `BLOB_READ_WRITE_TOKEN` automatically at deploy time — the exact variable the `@vercel/blob` SDK reads (see `server/photoStorage.js`). Do not define it manually in the dashboard.
+Connecting the store injects the Blob credentials automatically at deploy time — either `BLOB_STORE_ID` plus a Vercel-managed OIDC token (Vercel's current default for newly connected stores) or the legacy static `BLOB_READ_WRITE_TOKEN`. The `@vercel/blob` SDK resolves both shapes automatically (see `server/photoStorage.js`). Do not define either variable manually in the dashboard.
 
 `server/photoStorage.js` selects the backend automatically:
 
-- On Vercel (`VERCEL=1`, injected by the platform) with the Blob token present → **Vercel Blob**, private access.
+- On Vercel (`VERCEL=1`, injected by the platform) with a connected Blob store present (`BLOB_STORE_ID` for OIDC stores, or `BLOB_READ_WRITE_TOKEN` for legacy stores) → **Vercel Blob**, private access.
 - Everywhere else → local `server/uploads/` filesystem (development, unchanged).
+
+If the project runs on Vercel without any connected Blob store, photo sync fails fast with a clear `PhotoStorageConfigError` (HTTP 503) naming both credential variables — it never silently falls back to the ephemeral serverless filesystem.
 
 Optional `PHOTO_STORAGE_BACKEND` (`vercel-blob` | `filesystem`) overrides the automatic choice; see `.env.example`.
 
@@ -64,7 +66,7 @@ Open **Settings → Environment Variables** (Production) and add:
 | `MONGO_URI` | `mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/fieldmesh?retryWrites=true&w=majority` | Keep the database name (`/fieldmesh`) in the path. |
 | `SESSION_SECRET` | random 32+ character string | Generate with `node --input-type=module -e "import { randomBytes } from 'node:crypto'; console.log(randomBytes(48).toString('base64url'))"`. Never reuse a local secret. |
 | `SESSION_MAX_AGE_HOURS` | `8` | Optional; defaults to 8, allowed range 1–24. |
-| `BLOB_READ_WRITE_TOKEN` | *(do not set)* | Supplied automatically by Vercel once the Blob store is connected. |
+| `BLOB_STORE_ID`, `BLOB_READ_WRITE_TOKEN` | *(do not set)* | Supplied automatically by Vercel once the Blob store is connected: OIDC stores inject `BLOB_STORE_ID` (+ managed OIDC token), legacy stores inject `BLOB_READ_WRITE_TOKEN`. |
 | `VERCEL`, `NODE_ENV` | *(do not set)* | Supplied automatically by Vercel. |
 
 The `ORGANIZATION_NAME` / `SEED_*` variables are only needed for `npm run seed` locally; on Vercel you bring your own data through your own seeded accounts (run the seed against the Atlas database from your machine before going live, see step 8).
@@ -126,7 +128,7 @@ The seed script is idempotent (existing accounts are skipped) and only touches t
 1. As the technician, open the new work order, tick checklist items, set status **In Progress**, add a photo (camera or file), save. The update syncs immediately; the photo thumbnail renders from `GET /api/work-orders/:id/photos/:photoId` (authenticated; never a public Blob URL).
 2. As the manager, open the same work order → the technician's notes and the photo are visible.
 3. Add photos up to the limit: a work order accepts **at most three photos**; the fourth attempt is rejected with "A work order can have up to three photos."
-4. Confirm the Vercel function logs (`Deployments → Functions`) show no `PhotoStorageConfigError`. If photos fail with a 503 mentioning `BLOB_READ_WRITE_TOKEN`, the Blob store is not connected — repeat step 4.
+4. Confirm the Vercel function logs (`Deployments → Functions`) show no `PhotoStorageConfigError`. If photos fail with a 503 mentioning `BLOB_STORE_ID` or `BLOB_READ_WRITE_TOKEN`, the Blob store is not connected — repeat step 4.
 
 ## 11. Test PWA installation and offline synchronization
 
@@ -153,7 +155,7 @@ The seed script is idempotent (existing accounts are skipped) and only touches t
 
 | Symptom | Cause / fix |
 |---|---|
-| `503` from sync with "BLOB_READ_WRITE_TOKEN" | Blob store not connected — Project → Storage → Connect Store, redeploy. |
+| `503` from sync mentioning `BLOB_STORE_ID` / `BLOB_READ_WRITE_TOKEN` | Blob store not connected — Project → Storage → Connect Store, redeploy. |
 | Login works but reload logs out | Cookies require HTTPS + the proxy header; only test through the deployed HTTPS URL, not by opening the function URL directly. |
 | `MongooseServerSelectionError` in function logs | Atlas Network Access does not allow the functions (add `0.0.0.0/0`) or `MONGO_URI` is wrong (check the database name in the path). |
 | Photos 404 after a redeploy | Photo records live in MongoDB; the referenced Blob object must exist. Deleting the Blob store orphans photos — recreate the store only with data reset in mind. |

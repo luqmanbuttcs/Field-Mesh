@@ -11,14 +11,19 @@
  *
  * Backend selection (see resolvePhotoBackend):
  * - PHOTO_STORAGE_BACKEND=vercel-blob|filesystem forces a backend.
- * - Otherwise: on Vercel (VERCEL=1) with BLOB_READ_WRITE_TOKEN present,
+ * - Otherwise: on Vercel (VERCEL=1) with a connected Blob store present,
  *   photos go to Vercel Blob; everywhere else they go to the local
  *   uploads/ directory (preserved for local development).
  *
- * The @vercel/blob SDK reads BLOB_READ_WRITE_TOKEN automatically. On Vercel
- * this variable is injected when a Blob store is connected to the project
- * (Project → Storage). For local Blob testing, set BLOB_READ_WRITE_TOKEN
- * and PHOTO_STORAGE_BACKEND=vercel-blob in .env.
+ * Blob store credentials on Vercel come in two shapes (Project → Storage):
+ * - OIDC-connected stores (Vercel's current default) inject BLOB_STORE_ID
+ *   plus a Vercel-managed OIDC token. @vercel/blob 2.9.0 resolves this
+ *   automatically (via @vercel/oidc) — no static token is required.
+ * - Legacy static-token stores inject BLOB_READ_WRITE_TOKEN, which the
+ *   SDK also reads automatically. Both shapes select the blob backend.
+ *
+ * For local Blob testing, set BLOB_READ_WRITE_TOKEN and
+ * PHOTO_STORAGE_BACKEND=vercel-blob in .env.
  */
 
 import { randomUUID } from "node:crypto";
@@ -57,9 +62,15 @@ export function resolvePhotoBackend(env = process.env) {
   if (override === "vercel-blob" || override === "filesystem") return override;
   const onVercel = env.VERCEL === "1";
   if (onVercel) {
-    if (!env.BLOB_READ_WRITE_TOKEN) {
+    // OIDC-connected Blob stores (Vercel's current default) inject
+    // BLOB_STORE_ID and a Vercel-managed OIDC token; the @vercel/blob SDK
+    // resolves that authentication automatically. Legacy static-token
+    // stores inject BLOB_READ_WRITE_TOKEN. Either shape is valid.
+    const hasOidcStore = Boolean((env.BLOB_STORE_ID || "").trim());
+    const hasStaticToken = Boolean((env.BLOB_READ_WRITE_TOKEN || "").trim());
+    if (!hasOidcStore && !hasStaticToken) {
       throw new PhotoStorageConfigError(
-        "Photo storage is not configured. Connect a Vercel Blob store to this project so BLOB_READ_WRITE_TOKEN is injected, or set PHOTO_STORAGE_BACKEND explicitly."
+        "Photo storage is not configured. Connect a Vercel Blob store to this project so BLOB_STORE_ID (OIDC) or BLOB_READ_WRITE_TOKEN (static token) is injected, or set PHOTO_STORAGE_BACKEND explicitly."
       );
     }
     return "vercel-blob";
@@ -89,7 +100,8 @@ export async function storePhoto(buffer, mimeType, originalName) {
 
   if (resolvePhotoBackend() === "vercel-blob") {
     // Store in Vercel Blob with private access. The SDK automatically
-    // authenticates with BLOB_READ_WRITE_TOKEN.
+    // authenticates with the OIDC token (BLOB_STORE_ID stores) or the
+    // static BLOB_READ_WRITE_TOKEN (legacy stores).
     const pathname = `${BLOB_PATH_PREFIX}${id}.${extension}`;
     await put(pathname, buffer, {
       access: "private",
@@ -131,8 +143,8 @@ async function bufferFromStream(stream) {
 export async function retrievePhoto(fileName, mimeType) {
   if (resolvePhotoBackend() === "vercel-blob") {
     try {
-      // get() authenticates with BLOB_READ_WRITE_TOKEN and returns a stream;
-      // a missing blob resolves to null.
+      // get() authenticates via OIDC or the static read-write token and
+      // returns a stream; a missing blob resolves to null.
       const result = await get(fileName, { access: "private" });
       if (!result?.stream) return null;
       return {
