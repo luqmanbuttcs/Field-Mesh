@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "./api.js";
 import { createTechnicianForm } from "./workOrderForm.js";
 import { workOrderStatusLabels } from "../shared/workOrderStatus.js";
@@ -124,6 +124,41 @@ function Login({ onLogin }) {
   </main>;
 }
 
+function PhotoViewer({ photo, onClose }) {
+  const closeButtonRef = useRef(null);
+  // Move focus into the dialog on open and give it back on close, so keyboard
+  // users never lose their place in the app.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement;
+    closeButtonRef.current?.focus();
+    return () => previouslyFocused?.focus?.();
+  }, []);
+  // Escape dismisses the viewer; the page behind must not scroll while open.
+  useEffect(() => {
+    const keydown = event => { if (event.key === "Escape") onClose(); };
+    document.addEventListener("keydown", keydown);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", keydown);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [onClose]);
+  // Clicking the dark backdrop dismisses the viewer; clicks inside the dialog
+  // (including on the photograph itself) bubble to the backdrop but never
+  // match the target check, so only bare-backdrop clicks close it.
+  return <div className="photo-viewer-backdrop" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="photo-viewer" role="dialog" aria-modal="true" aria-labelledby="photo-viewer-title">
+      <header className="photo-viewer-bar">
+        <span id="photo-viewer-title" className="photo-viewer-name">{photo.name}</span>
+        <button ref={closeButtonRef} type="button" className="photo-viewer-close" onClick={onClose} aria-label="Close photo viewer">×</button>
+      </header>
+      <img className="photo-viewer-image" src={photo.url} alt={photo.name}/>
+      <p className="photo-viewer-hint">Loaded through your authenticated FieldMesh session — never a public link.</p>
+    </div>
+  </div>;
+}
+
 function App() {
   const [phase, setPhase] = useState("booting");
   const [user, setUser] = useState(null);
@@ -144,8 +179,10 @@ function App() {
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState("");
   const [newOrder, setNewOrder] = useState({ title: "", site: "", instructions: "", dueAt: "", assignedTo: "" });
+  const [viewingPhoto, setViewingPhoto] = useState(null);
 
   const selected = useMemo(() => orders.find(order => order.id === selectedId) || null, [orders, selectedId]);
+  const closeViewer = useCallback(() => setViewingPhoto(null), []);
   const statusForOrder = order => user?.role === "technician" && order.id === selectedId ? form.status : order.status;
   const displayOrders = orders;
   const totals = useMemo(() => ({
@@ -484,11 +521,11 @@ function App() {
                 <div className="checklist-items">{form.checklist.map(item => <label className={`check-row ${item.done ? "check-done" : ""}`} key={item.id}><input type="checkbox" checked={item.done} onChange={event => setForm(current => ({ ...current, checklist: current.checklist.map(check => check.id === item.id ? { ...check, done: event.target.checked } : check) }))}/><span className="fake-check"><Icon name="check" size={13}/></span><span>{item.label}</span></label>)}</div>
                 <label className="notes-label">FIELD NOTES<textarea rows="3" maxLength="3000" value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} placeholder="Record a reading, observation, or follow-up…"/></label>
                 <div className="evidence-header"><span className="info-label">PHOTO EVIDENCE</span><small>Up to 3 photos</small></div>
-                <div className="photo-strip">{selected.photos?.map(photo => <a key={photo.id} className="photo-thumb synced-photo" href={photo.url} target="_blank" rel="noreferrer" title={photo.name}><img src={photo.url} alt={photo.name}/><span><Icon name="cloud" size={13}/></span></a>)}{queuedPhotos.map(photo => <div className="photo-thumb" key={photo.id} title={`${photo.name} · waiting to sync`}><img src={photo.preview} alt={photo.name}/><span className="local-photo-mark"><Icon name="clock" size={13}/></span></div>)}{photos.map(photo => <div className="photo-thumb" key={photo.id}><img src={photo.preview} alt={photo.name}/><button type="button" onClick={() => setPhotos(current => current.filter(item => item.id !== photo.id))} aria-label={`Remove ${photo.name}`}>×</button></div>)}{photos.length + queuedPhotos.length + (selected.photos?.length || 0) < 3 && <label className="photo-add"><input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={selectPhotos}/><Icon name="camera" size={18}/><span>Add photo</span></label>}</div>
+                <div className="photo-strip">{selected.photos?.map(photo => <button type="button" key={photo.id} className="photo-thumb synced-photo" onClick={() => setViewingPhoto(photo)} title={photo.name} aria-label={`View ${photo.name} full screen`}><img src={photo.url} alt={photo.name}/><span><Icon name="cloud" size={13}/></span></button>)}{queuedPhotos.map(photo => <div className="photo-thumb" key={photo.id} title={`${photo.name} · waiting to sync`}><img src={photo.preview} alt={photo.name}/><span className="local-photo-mark"><Icon name="clock" size={13}/></span></div>)}{photos.map(photo => <div className="photo-thumb" key={photo.id}><img src={photo.preview} alt={photo.name}/><button type="button" onClick={() => setPhotos(current => current.filter(item => item.id !== photo.id))} aria-label={`Remove ${photo.name}`}>×</button></div>)}{photos.length + queuedPhotos.length + (selected.photos?.length || 0) < 3 && <label className="photo-add"><input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={selectPhotos}/><Icon name="camera" size={18}/><span>Add photo</span></label>}</div>
                 {conflict && <div className="conflict-card"><b>Another update reached the server first.</b><p>Choose how to resolve this saved work.</p><div><button type="button" className="button button-secondary" onClick={() => resolveConflict("server")}>Use server</button><button type="button" className="button button-primary" onClick={() => resolveConflict("local")}>Keep my field work</button></div></div>}
                 <button className="button button-primary save-button" disabled={saving || syncing || Boolean(conflict)}>{saving ? "Saving…" : connected ? "Save field update" : "Save offline update"}<Icon name={connected ? "cloud" : "wifi"}/></button>
                 <p className="save-caption"><span className={`save-dot ${connected ? "" : "dot-offline"}`}/>{connected ? "Saved here first, then synced to your team" : "Saved on this device · will sync when you reconnect"}</p>
-              </form> : <div className="manager-progress"><div className="checklist-title"><div><span className="info-label">FIELD CHECKLIST</span><b>{selected.checklist.filter(item => item.done).length} of {selected.checklist.length} complete</b></div><progress className="checklist-progress" value={selected.checklist.filter(item => item.done).length} max={selected.checklist.length || 1} aria-label="Checklist progress"/></div><div className="checklist-items">{selected.checklist.map(item => <div className={`check-row ${item.done ? "check-done" : ""}`} key={item.id}><span className="fake-check"><Icon name="check" size={13}/></span><span>{item.label}</span></div>)}</div>{selected.notes && <div className="manager-notes"><span className="info-label">TECHNICIAN NOTES</span><p>{selected.notes}</p></div>}{selected.photos?.length > 0 && <div className="manager-photos"><span className="info-label">FIELD PHOTOS</span><div className="photo-strip">{selected.photos.map(photo => <a className="photo-thumb" href={photo.url} target="_blank" rel="noreferrer" key={photo.id}><img src={photo.url} alt={photo.name}/></a>)}</div></div>}</div>}
+              </form> : <div className="manager-progress"><div className="checklist-title"><div><span className="info-label">FIELD CHECKLIST</span><b>{selected.checklist.filter(item => item.done).length} of {selected.checklist.length} complete</b></div><progress className="checklist-progress" value={selected.checklist.filter(item => item.done).length} max={selected.checklist.length || 1} aria-label="Checklist progress"/></div><div className="checklist-items">{selected.checklist.map(item => <div className={`check-row ${item.done ? "check-done" : ""}`} key={item.id}><span className="fake-check"><Icon name="check" size={13}/></span><span>{item.label}</span></div>)}</div>{selected.notes && <div className="manager-notes"><span className="info-label">TECHNICIAN NOTES</span><p>{selected.notes}</p></div>}{selected.photos?.length > 0 && <div className="manager-photos"><span className="info-label">FIELD PHOTOS</span><div className="photo-strip">{selected.photos.map(photo => <button type="button" className="photo-thumb" onClick={() => setViewingPhoto(photo)} key={photo.id} aria-label={`View ${photo.name} full screen`}><img src={photo.url} alt={photo.name}/></button>)}</div></div>}</div>}
             </>}
           </aside>
         </section>
@@ -498,6 +535,8 @@ function App() {
     </main>
 
     {banner && <div className={`toast ${banner.toLowerCase().includes("error") || banner.toLowerCase().includes("failed") ? "toast-error" : ""}`} role="status"><Icon name={banner.toLowerCase().includes("conflict") ? "alert" : "cloud"} size={17}/><span>{banner}</span><button onClick={() => setBanner("")} aria-label="Dismiss message">×</button></div>}
+
+    {viewingPhoto && <PhotoViewer photo={viewingPhoto} onClose={closeViewer}/>}
 
     {createOpen && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setCreateOpen(false); }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="create-title"><div className="modal-heading"><div><span className="eyebrow">NEW ASSIGNMENT</span><h2 id="create-title">Create a work order</h2></div><button className="icon-button" onClick={() => setCreateOpen(false)} aria-label="Close">×</button></div><form className="stack-form" onSubmit={createAssignment}>
       <label>Work order title<input required minLength="3" maxLength="140" value={newOrder.title} onChange={event => setNewOrder({ ...newOrder, title: event.target.value })} placeholder="e.g. Inspect air handling unit"/></label>

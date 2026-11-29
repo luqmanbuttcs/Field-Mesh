@@ -6,7 +6,13 @@ import { acknowledgeOutboxMutation, getOutbox, getPhoto, putOutbox } from "./off
 
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
-registerRoute(new NavigationRoute(createHandlerBoundToURL("/index.html")));
+// denylist: navigations to the authenticated API (photo endpoints included)
+// must reach the network instead of being answered with the SPA shell —
+// otherwise opening a photo URL reloaded the FieldMesh homepage. Everything
+// else keeps the offline application-shell behavior.
+registerRoute(new NavigationRoute(createHandlerBoundToURL("/index.html"), {
+  denylist: [/^\/api(?:\/|$)/]
+}));
 self.skipWaiting();
 
 async function imageAsDataUrl(blob) {

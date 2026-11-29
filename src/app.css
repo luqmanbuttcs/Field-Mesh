@@ -248,6 +248,27 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .footnote-dot { width: 6px; height: 6px; border-radius: 50%; background: #8eaa6b; }
 .mobile-brand { display: none; }
 
+/* ── Full-screen photo viewer ────────────────────────────────────────────────── */
+/* Synced photo thumbs are real buttons now (no page navigation): reset the UA
+   button chrome so they look exactly like the other thumbs and zoom on hover. */
+button.photo-thumb { padding: 0; cursor: zoom-in; }
+.photo-viewer-backdrop { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 20px; background: rgba(8, 17, 13, .87); backdrop-filter: blur(4px); }
+.photo-viewer { display: flex; width: min(1100px, 100%); max-height: calc(100vh - 40px); flex-direction: column; border-radius: 14px; background: #0c1d16; box-shadow: 0 30px 90px rgba(0, 0, 0, .5); overflow: hidden; }
+.photo-viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 12px 10px 15px; color: #e2ebe2; background: rgba(255, 255, 255, .05); }
+.photo-viewer-name { overflow: hidden; min-width: 0; font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.photo-viewer-close { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border: 1px solid rgba(255, 255, 255, .22); border-radius: 10px; color: #f2f6f0; background: rgba(255, 255, 255, .08); font-size: 20px; line-height: 1; cursor: pointer; }
+.photo-viewer-close:hover { background: rgba(255, 255, 255, .17); }
+.photo-viewer-image { display: block; min-height: 0; max-width: 100%; max-height: min(76vh, 840px); object-fit: contain; background: #0c1d16; }
+.photo-viewer-hint { margin: 0; padding: 9px 15px 11px; color: #93a89a; background: rgba(255, 255, 255, .05); font-size: 9px; text-align: center; }
+@media (max-width: 600px) {
+  .photo-viewer-backdrop { padding: 10px; }
+  .photo-viewer { width: 100%; border-radius: 12px; }
+  .photo-viewer-image { max-height: 62vh; }
+  .photo-viewer-name { font-size: 10px; }
+  .photo-viewer-close { width: 31px; height: 31px; font-size: 18px; }
+  .photo-viewer-hint { font-size: 8px; }
+}
+
 @media (min-width: 1450px) { .content-wrap { padding-right: 48px; padding-left: 48px; } .work-area { grid-template-columns: minmax(420px, .95fr) minmax(430px, 1.05fr); } }
 @media (max-width: 1120px) { .sidebar { width: 220px; } .main-panel { width: calc(100% - 220px); margin-left: 220px; } .content-wrap { padding-right: 24px; padding-left: 24px; } .topbar { padding: 0 24px; } .work-area { grid-template-columns: minmax(290px, .9fr) minmax(330px, 1.1fr); gap: 12px; } .stat-grid { gap: 9px; } .stat-card { padding-right: 12px; padding-left: 12px; } }
 @media (max-width: 860px) { .sidebar { position: static; width: 65px; align-items: center; padding: 21px 8px 14px; } .sidebar .brand { padding: 0; } .sidebar .brand > span:last-child, .workspace-chip, .nav-label, .nav-item:not(.nav-active), .nav-active { font-size: 0; } .sidebar .brand > span:last-child, .side-note, .nav-count, .sidebar-divider, .profile-copy, .workspace-chip, .logout-button { display: none; } .nav-item.nav-active { width: 42px; height: 42px; justify-content: center; margin-top: 40px; padding: 0; } .profile-card { justify-content: center; padding: 13px 0 0; } .avatar { width: 33px; height: 33px; } .main-panel { width: calc(100% - 65px); margin-left: 0; } .work-area { grid-template-columns: 1fr; } .detail-panel, .detail-empty { min-height: 0; } .detail-empty { min-height: 280px; } .stat-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .login-shell { grid-template-columns: .85fr 1.15fr; } .login-story { padding-right: 7%; padding-left: 7%; } .story-art { transform: scale(.82); transform-origin: left top; } .topbar-logout { display: grid; } }
